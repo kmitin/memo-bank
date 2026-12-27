@@ -238,3 +238,194 @@ def test_split_sections_and_token_estimate():
     secs = dict(mb._split_sections("# T\npre\n\n## Rule\nrule body\n\n## History\nhist\n"))
     assert "Rule" in secs and "rule body" in secs["Rule"]
     assert mb._estimate_tokens("abcd" * 10) == 10
+
+
+def test_environment_path_to_document(commerce_path, commerce):
+    import json
+    import frontmatter
+    from conftest import write_rule
+    full = mb.fed_resolve_path(commerce, "checkout/api/refunds/src/retry.py")
+    assert full == mb.fed_resolve_path(commerce, "src/retry.py", slice="refunds")
+    assert full["lineage"] == ["@environment", "@island", "checkout", "api", "refunds"]
+    assert [r["document_path"] for r in full["results"]] == [
+        "checkout/api/refunds/docs/specs/retry-id.md",
+        "checkout/api/refunds/docs/specs/refund-reason.md",
+        "checkout/api/docs/specs/validate-request.md",
+        "checkout/docs/specs/payment-attempt.md",
+        "policies/docs/specs/order-id.md",
+        str(commerce_path.parent.parent / "work/docs/specs/no-secrets.md")]
+    for hit in full["results"]:
+        doc = mb.fed_get(commerce, hit["id"], corpus=hit["corpus"])
+        path = commerce_path.parent / hit["document_path"]
+        assert doc["body"] == frontmatter.load(path).content
+    section = mb.fed_get_section(commerce, "retry-id", "Contract", corpus="refunds")
+    assert "refunds / retry-id" in section["body"]
+    data = json.loads(commerce_path.read_text())
+    data["environment_rules_root"] = "../personal"
+    write_rule(commerce_path.parent.parent / "personal", "@environment", "personal-rule")
+    commerce_path.write_text(json.dumps(data))
+    personal = mb.load_federation(mb.parse_registry(commerce_path))
+    assert mb.fed_resolve_path(personal, "catalog/file")["results"][0]["id"] == "order-id"
+    assert mb.fed_resolve_path(personal, "catalog/file")["results"][-1]["id"] == "personal-rule"
+
+
+def test_rules_follow_ancestry(commerce, commerce_path, tmp_path):
+    from conftest import make_registry
+    shared = {"no-secrets", "order-id"}
+    checkout = shared | {"payment-attempt"}
+    refunds = checkout | {"validate-request", "refund-reason"}
+    for path, expected in [("checkout/api/refunds/src/retry.py", refunds | {"retry-id"}),
+                           ("checkout/api/refunds/src/read.py", refunds),
+                           ("checkout/web/src/retry.py", checkout),
+                           ("catalog/src/retry.py", shared)]:
+        answer = mb.fed_resolve_path(commerce, path)
+        assert {hit["id"] for hit in answer["results"]} == expected
+        context = mb.fed_compose_context(commerce, path=path, budget_tokens=1)
+        assert {hit["id"] for hit in context["references"]} == expected
+    reg = make_registry(tmp_path / "analytics", [("reports", ".", None)],
+                        environment_rules_root="../work")
+    fed = mb.load_federation(mb.parse_registry(reg))
+    assert [h["id"] for h in mb.fed_resolve_path(fed, "src/retry.py")["results"]] == ["no-secrets"]
+    assert mb.fed_resolve_path(commerce, "src/retry.py")["error"] == "slice_required"
+    assert mb.fed_resolve_path(commerce, "../secret", slice="api")["error"]
+
+
+def test_insert_intermediate_node(commerce_path):
+    import json
+    from conftest import write_rule
+    base = commerce_path.parent
+    data = json.loads(commerce_path.read_text())
+    data["slices"][2]["parent"] = "extra"
+    data["slices"].append(dict(name="extra", root="extra", parent="api"))
+    (base / "extra/docs").mkdir(parents=True)
+    commerce_path.write_text(json.dumps(data))
+    fed = mb.load_federation(mb.parse_registry(commerce_path))
+    def count(name):
+        return len(mb.fed_resolve_path(fed, "src/retry.py", slice=name)["results"])
+    assert count("refunds") == 6
+    write_rule(base / "extra", "extra", "payment-attempt")
+    fed.reload_if_stale()
+    assert [count(n) for n in ("refunds", "api", "web", "catalog")] == [7, 4, 3, 2]
+    assert mb.fed_get(fed, "payment-attempt")["error"] == "ambiguous_id"
+    assert "extra /" in mb.fed_get(fed, "payment-attempt", corpus="extra")["body"]
+    assert len(mb.fed_compose_context(fed, path="src/retry.py", slice="refunds")["sections"]) == 7
+
+
+def test_deep_resolution(tmp_path):
+    from conftest import write_rule
+    refs = []
+    for i in range(100):
+        name = f"layer-{i}"
+        write_rule(tmp_path / name, name, name)
+        refs.append(mb.SliceRef(name, tmp_path / name, refs[-1].name if refs else None))
+    fed = mb.load_federation(refs[::-1])
+    hits = mb.fed_resolve_path(fed, "file", slice="layer-99")["results"]
+    assert [hit["id"] for hit in hits] == [r.name for r in refs[::-1]]
+
+
+def test_missing_parent_is_branch_local(commerce_path):
+    (commerce_path.parent / "checkout/api").rename(commerce_path.parent / "offline")
+    fed = mb.load_federation(mb.parse_registry(commerce_path))
+    assert mb.fed_resolve_path(fed, "checkout/api/refunds/src/a")["partial"]
+    assert not mb.fed_resolve_path(fed, "checkout/web/src/a")["partial"]
+
+
+def test_strongest_glob_wins_in_both_orders(tmp_path):
+    specs = tmp_path / "docs/specs"
+    _write(specs, "other", kind="spec", applies_to=["src/*.py"], tags=["t"], body="other")
+    for patterns in (["src/**", "src/main.py"], ["src/main.py", "src/**"]):
+        _write(specs, "exact", kind="spec", applies_to=patterns, tags=["t"], body="exact")
+        hits = mb.tool_resolve_path(_corpus(tmp_path), "src/main.py")
+        assert [(h["id"], h["matched_glob"]) for h in hits] == [
+            ("exact", "src/main.py"), ("other", "src/*.py")]
+
+
+def test_exact_local_rule_keeps_ancestors(commerce):
+    matches = mb.fed_resolve_path(commerce, "src/retry.py", slice="refunds")["results"]
+    assert matches[0]["id"] == "retry-id"
+    assert [m["depth"] for m in matches] == [4, 4, 3, 2, 1, 0]
+
+
+@pytest.mark.parametrize("status", ["draft", "deprecated", "superseded"])
+def test_only_active_governs(tmp_path, status):
+    from conftest import write_rule
+    path = write_rule(tmp_path, "main", "widget", status=status)
+    fed = mb.load_federation([mb.SliceRef("main", tmp_path)])
+    assert mb.fed_get(fed, "widget")["frontmatter"]["status"] == status
+    assert mb.fed_resolve_path(fed, "src/x")["coverage"] == "uncovered"
+    assert mb.fed_search_live(fed, "widget")["results"] == []
+    assert mb.fed_compose_context(fed, question="widget", tags=["demo"])["candidates"] == []
+    path.write_text(path.read_text().replace(status, "active"))
+    fed.reload_if_stale()
+    assert mb.fed_resolve_path(fed, "src/x")["coverage"] == "project"
+
+
+def test_reload_with_old_index(tmp_path):
+    import os
+    from conftest import write_rule
+    import doc_validator
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "main.py").touch()
+    doc = write_rule(tmp_path, "umbrella", "rule", "src/main.py")
+    index = tmp_path / "docs/index.json"
+    assert doc_validator.main([str(tmp_path), "--index", str(index)]) == 0
+    original = index.read_bytes()
+    fed = mb.load_federation([mb.SliceRef("main", tmp_path)])
+    direct = _corpus(tmp_path)
+    before = doc.stat().st_mtime_ns
+    doc.write_text(doc.read_text().replace("main.py", "next.py"))
+    os.utime(doc, ns=(before, before))
+    assert fed.reload_if_stale() == ["main"]
+    assert direct.reload_if_stale() == ["main"]
+    for c in (direct, fed.slices["main"], _corpus(tmp_path)):
+        assert not mb.tool_resolve_path(c, "src/main.py")
+        assert mb.tool_resolve_path(c, "src/next.py")[0]["id"] == "rule"
+        assert mb.tool_get(c, "rule")["frontmatter"]["applies_to"] == ["src/next.py"]
+    doc = doc.rename(doc.with_name("new-name.md"))
+    fed.reload_if_stale()
+    assert mb.fed_get(fed, "rule")["path"].endswith("new-name.md")
+    doc.unlink()
+    fed.reload_if_stale()
+    assert mb.fed_resolve_path(fed, "src/next.py")["results"] == []
+    assert index.read_bytes() == original
+
+
+def test_shared_reload(commerce, commerce_path, tmp_path):
+    from conftest import make_registry, write_rule
+    other = make_registry(tmp_path / "analytics", [("reports", ".", None)],
+                          environment_rules_root="../work")
+    personal = make_registry(tmp_path / "personal", [("notes", ".", None)])
+    analytics = mb.load_federation(mb.parse_registry(other))
+    isolated = mb.load_federation(mb.parse_registry(personal))
+    write_rule(tmp_path / "work", "@environment", "extra")
+    assert commerce.reload_if_stale() == analytics.reload_if_stale() == ["@environment"]
+    assert isolated.reload_if_stale() == []
+    write_rule(commerce_path.parent / "checkout", "checkout", "new-rule")
+    commerce.reload_if_stale()
+    for name in ("api", "refunds", "web", "catalog"):
+        matches = mb.fed_resolve_path(commerce, "file", slice=name)["results"]
+        assert ("new-rule" in {r["id"] for r in matches}) == (name != "catalog")
+    assert analytics.reload_if_stale() == []
+
+
+def test_reload_reports_failure_and_recovers(commerce, commerce_path):
+    doc = commerce_path.parent / "checkout/docs/specs/payment-attempt.md"
+    original = doc.read_text()
+    doc.write_text("---\ninvalid: [\n---\n")
+    commerce.reload_if_stale()
+    assert mb.fed_resolve_path(commerce, "checkout/web/src/a")["partial"]
+    assert not mb.fed_resolve_path(commerce, "catalog/src/a")["partial"]
+    doc.write_text(original)
+    commerce.reload_if_stale()
+    assert not mb.fed_resolve_path(commerce, "checkout/web/src/a")["partial"]
+
+
+def test_recursive_glob_never_outranks_exact_file(tmp_path):
+    specs = tmp_path / "docs/specs"
+    recursive = "src/**/*.py"
+    _write(specs, "broad", kind="spec", applies_to=[recursive], tags=["t"], body="other")
+    _write(specs, "exact", kind="spec", applies_to=[recursive, "src/main.py"], tags=["t"], body="exact")
+    hits = mb.tool_resolve_path(_corpus(tmp_path), "src/main.py")
+    assert [(h["id"], h["matched_glob"]) for h in hits] == [
+        ("exact", "src/main.py"), ("broad", recursive)]

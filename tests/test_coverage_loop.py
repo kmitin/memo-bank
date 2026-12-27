@@ -67,7 +67,7 @@ def test_now_covered_detects_resolution(tmp_path):
         BacklogEntry("src/covered/x.ts", "frontend", "2026-06-17", "2026-06-17", 1),
         BacklogEntry("src/uncovered/y.ts", "frontend", "2026-06-17", "2026-06-17", 1),
     ]
-    assert cl.now_covered(fed, entries) == ["src/covered/x.ts"]
+    assert cl.now_covered(fed, entries) == [("frontend", "src/covered/x.ts")]
 
 
 def test_run_reconciles_and_is_nonblocking(tmp_path):
@@ -91,3 +91,26 @@ def test_run_reconciles_and_is_nonblocking(tmp_path):
     # default source_globs (registry has none): src/ paths classified, Makefile (non-src) filtered out
     assert "Makefile" not in report["uncovered"]
     assert report["uncovered"] == ["src/uncovered/y.ts"]
+
+
+def test_missing_slice_keeps_demand(commerce_path, tmp_path):
+    from conftest import write_rule
+    root = commerce_path.parent
+    store = root / "backlog.json"
+    _git(root, "init", "-q")
+    for folder in ("checkout/web", "checkout/api/refunds", "catalog"):
+        src = root / folder / "src"
+        src.mkdir()
+        (src / "retry.py").touch()
+    _git(root, "add", ".")
+    rep = cl.run(commerce_path, None, True, store)
+    assert rep["gaps"] == [{"slice": "catalog", "path": "src/retry.py", "coverage": "shared_only"}]
+    original = store.read_bytes()
+    write_rule(root / "catalog", "catalog", "local")
+    assert cl.run(commerce_path, "absent", False, store)["incomplete"]
+    assert store.read_bytes() == original
+    (tmp_path / "work").rename(tmp_path / "offline")
+    assert cl.run(commerce_path, None, True, store)["incomplete"]
+    assert store.read_bytes() == original
+    (tmp_path / "offline").rename(tmp_path / "work")
+    assert cl.run(commerce_path, None, True, store)["backlog_size"] == 0

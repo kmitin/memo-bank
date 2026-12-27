@@ -147,3 +147,37 @@ def test_adapter_drift_runs_for_a_slice_with_an_empty_corpus(tmp_path):
     assert fed.slices["main"].by_id == {}                 # genuinely empty corpus
     ids = {f.doc_id for f in dc.find_drift(fed)}
     assert "grill-with-docs:0001.md" in ids, ids
+
+
+def test_expiry_boundary(tmp_path):
+    from datetime import date
+    import memo_bank as mb
+    from conftest import write_rule
+    _git(tmp_path, "init", "-q")
+    p = write_rule(tmp_path, "main", "due")
+    p.write_text(p.read_text().replace("indexed:", "valid_until: 2026-12-16\nindexed:"))
+    write_rule(tmp_path, "main", "undated")
+    fed = mb.load_federation([mb.SliceRef("main", tmp_path)])
+    doc = fed.slices["main"].by_id["due"]
+    assert not mb.is_expired(doc, date(2026, 12, 16))
+    assert mb.is_expired(doc, date(2026, 12, 17))
+    assert dc.find_drift(fed, today=date(2026, 12, 16)) == []
+    findings = dc.find_drift(fed, today=date(2026, 12, 17))
+    assert [(f.doc_id, f.expired, f.changed) for f in findings] == [("due", True, [])]
+    (tmp_path / "source.py").touch()
+    _git(tmp_path, "add", "source.py")
+    due = [f for f in dc.find_drift(fed, today=date(2026, 12, 17)) if f.doc_id == "due"]
+    assert len(due) == 1 and due[0].expired and due[0].changed == ["source.py"]
+
+
+def test_inherited_drift_in_nested_project(commerce, commerce_path):
+    root = commerce_path.parent
+    _git(root, "init", "-q")
+    file = root / "checkout/api/refunds/src/retry.py"
+    file.parent.mkdir()
+    file.touch()
+    _git(root, "add", str(file))
+    findings = dc.find_drift(commerce)
+    assert {f.doc_id for f in findings} == {"payment-attempt", "validate-request",
+        "refund-reason", "retry-id", "no-secrets", "order-id"}
+    assert all(f.changed in (["src/retry.py"], ["refunds:src/retry.py"]) for f in findings)

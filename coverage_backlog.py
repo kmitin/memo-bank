@@ -53,30 +53,30 @@ class LocalBacklogStore:
         self.store_path.write_text(
             json.dumps({"entries": [asdict(e) for e in entries]}, indent=2) + "\n")
 
-    def reconcile(self, upserts: list[Miss], removals: list[str],
+    def reconcile(self, upserts: list[Miss], removals: list[tuple[str, str]],
                   today: str | None = None) -> ReconcileResult:
         today = today or date.today().isoformat()
-        entries = {e.path: e for e in self.load()}
+        entries = {(e.slice, e.path): e for e in self.load()}
         added: list[str] = []
         incremented: list[str] = []
         removed: list[str] = []
 
         for m in sorted(upserts, key=lambda m: m.path):
-            if m.path in entries:
-                e = entries[m.path]
+            key = (m.slice, m.path)
+            if key in entries:
+                e = entries[key]
                 e.hits += 1
                 e.last_seen = today
                 incremented.append(m.path)
             else:
-                entries[m.path] = BacklogEntry(
+                entries[key] = BacklogEntry(
                     path=m.path, slice=m.slice,
                     first_seen=today, last_seen=today, hits=1)
                 added.append(m.path)
 
-        for path in removals:
-            if path in entries:
-                del entries[path]
-                removed.append(path)
+        for key in removals:
+            if key in entries:
+                removed.append(entries.pop(key).path)
 
         self._save(list(entries.values()))
         return ReconcileResult(added=added, incremented=incremented, removed=removed)

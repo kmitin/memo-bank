@@ -9,9 +9,8 @@ Surface (all eight tools live, in both single-corpus and federation mode):
     docs.search_live · docs.search_archive · docs.resolve_term
     docs.compose_context
 
-Corpus loading prefers a validator-generated docs/index.json and falls back to
-a filesystem walk + frontmatter parse. The federation reloads a slice when its
-content changes (mtime-based), so edits are picked up without a restart.
+Markdown is authoritative. Both serving modes reload changed sources before
+each request without writing to the project.
 
 Optional `--rerank jev` re-ranks docs.search_live semantically via TypeSafe's
 API (see rerank.py); without it the server makes no network calls.
@@ -29,6 +28,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ import frontmatter
 import yaml
 
 import spec_sources
+from project_config import SliceRef, lineage, owner, parse_registry
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
@@ -67,6 +68,9 @@ class CorpusDoc:
     owner: str | None = None
     indexed: bool = True
     last_reviewed: str | None = None
+    valid_until: str | None = None
+    metadata: dict = field(default_factory=dict, repr=False)
+    body: str = field(default="", repr=False)
 
     @property
     def abs_path(self) -> Path:
@@ -83,7 +87,22 @@ class CorpusDoc:
             "path": self.rel_path,
             "tags": list(self.tags),
             "indexed": self.indexed,
+            "status": self.status,
+            "expired": is_expired(self, date.today()),
         }
+
+
+def is_governing(doc: CorpusDoc) -> bool:
+    return doc.kind in DOC_KINDS_LIVE and doc.indexed and doc.status == "active"
+
+
+def is_expired(doc: CorpusDoc, today: date) -> bool:
+    if not doc.valid_until:
+        return False
+    try:
+        return today > date.fromisoformat(str(doc.valid_until))
+    except ValueError:
+        return True  # malformed dates also need review
 
 
 @dataclass
@@ -92,6 +111,17 @@ class Corpus:
     by_id: dict[str, CorpusDoc] = field(default_factory=dict)
     corpora: dict[str, Path] = field(default_factory=dict)  # name -> root
     terms: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # term -> entries
+
+    signatures: dict[str, str] = field(default_factory=dict)
+    strict_ids: bool = True
+
+    def reload_if_stale(self) -> list[str]:
+        changed = [name for name, root in self.corpora.items()
+                   if corpus_signature(root) != self.signatures.get(name)]
+        if changed:
+            fresh = load_corpus(list(self.corpora.items()), self.strict_ids)
+            self.by_id, self.terms, self.signatures = fresh.by_id, fresh.terms, fresh.signatures
+        return changed
 
     def docs(self) -> list[CorpusDoc]:
         return list(self.by_id.values())
@@ -102,24 +132,23 @@ class DuplicateIdError(ValueError):
     (silent overwrite at ingestion is the hazard the eval harness surfaced)."""
 
 
-def corpus_signature(root: Path) -> str:
-    """A cheap content signature for a corpus root — sorted (path, mtime_ns)
-    over the inputs that affect what's served. Used for staleness/reload."""
-    import hashlib
-    parts: list[str] = []
+def _markdown_paths(root: Path):
     docs = root / "docs"
-    if docs.exists():
-        for p in sorted(docs.rglob("*.md")):
-            rel = p.relative_to(docs)
-            if any(seg.startswith("_") for seg in rel.parts[:-1]):
-                continue
-            parts.append(f"{p}:{p.stat().st_mtime_ns}")
-    extras = [root / "docs" / "index.json"]
-    extras.extend(spec_sources.artifact_paths(root))   # every detected source
-    for extra in extras:
-        if extra.exists():
-            parts.append(f"{extra}:{extra.stat().st_mtime_ns}")
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
+    for path in sorted(docs.rglob("*.md")):
+        if not any(seg.startswith("_") for seg in path.relative_to(docs).parts[:-1]):
+            yield path
+
+
+def corpus_signature(root: Path) -> str:
+    """Hash names and contents, including edits that preserve size and mtime."""
+    import hashlib
+    if not root.is_dir():
+        raise FileNotFoundError(str(root))
+    digest = hashlib.sha256()
+    for path in sorted(set(_markdown_paths(root)).union(spec_sources.artifact_paths(root))):
+        digest.update(str(path).encode("utf-8", "surrogateescape") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def _load_terms(root: Path) -> list[dict[str, Any]]:
@@ -140,39 +169,10 @@ def _coerce_str_list(v: Any) -> list[str]:
     return [str(v)]
 
 
-def _doc_from_index_entry(
-    entry: dict[str, Any], corpus_name: str, corpus_root: Path
-) -> CorpusDoc | None:
-    """Build a CorpusDoc from one entry in docs/index.json."""
-    if not entry.get("id") or not entry.get("kind"):
-        return None
-    return CorpusDoc(
-        id=str(entry["id"]),
-        kind=str(entry["kind"]),
-        subproject=str(entry.get("subproject") or corpus_name),
-        title=str(entry.get("title") or entry["id"]),
-        corpus_name=corpus_name,
-        corpus_root=corpus_root,
-        rel_path=str(entry.get("path") or ""),
-        applies_to=_coerce_str_list(entry.get("applies_to")),
-        tags=_coerce_str_list(entry.get("tags")),
-        related=_coerce_str_list(entry.get("related")),
-        status=entry.get("status"),
-        owner=entry.get("owner"),
-        indexed=bool(entry.get("indexed", True)),
-        last_reviewed=entry.get("last_reviewed"),
-    )
-
-
 def _doc_from_markdown(
     path: Path, corpus_name: str, corpus_root: Path
 ) -> CorpusDoc | None:
-    """Fallback path: parse a docs/**/*.md directly when no index.json."""
-    try:
-        doc = frontmatter.load(str(path))
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("skipping %s (frontmatter parse failed: %s)", path, exc)
-        return None
+    doc = frontmatter.load(str(path))
     m = doc.metadata
     if not m.get("id") or not m.get("kind"):
         return None
@@ -192,6 +192,7 @@ def _doc_from_markdown(
         owner=m.get("owner"),
         indexed=bool(m.get("indexed", True)),
         last_reviewed=m.get("last_reviewed"),
+        valid_until=m.get("valid_until"), metadata=dict(m), body=doc.content,
     )
 
 
@@ -199,16 +200,15 @@ def load_corpus(corpora_arg: list[tuple[str, Path]],
                 strict_ids: bool = True) -> Corpus:
     """Load all configured corpora into a single in-memory namespace.
 
-    For each corpus, prefer docs/index.json (fast). Fall back to walking
-    docs/**/*.md and parsing frontmatter (slow, but always works). Also loads
-    term-map entries per root for resolve_term.
+    Take one in-memory snapshot of Markdown metadata and bodies. Generated
+    indexes are for downstream consumers, never a source of live rules.
 
     strict_ids (default True): a duplicate id within one load is a HARD ERROR
     (DuplicateIdError), not a silent keep-first — silent overwrite at ingestion
     is a real corpus hazard (the eval harness surfaced it via colliding
     README.md files). Pass strict_ids=False to fall back to warn-and-keep-first.
     """
-    corpus = Corpus()
+    corpus = Corpus(strict_ids=strict_ids)
 
     def add(d: CorpusDoc | None) -> int:
         if d is None:
@@ -226,38 +226,12 @@ def load_corpus(corpora_arg: list[tuple[str, Path]],
 
     for name, root in corpora_arg:
         root = root.resolve()
-        if not root.exists():
-            LOG.warning("corpus '%s' root does not exist: %s", name, root)
-            continue
+        corpus.signatures[name] = corpus_signature(root)
         corpus.corpora[name] = root
         for e in _load_terms(root):
             corpus.terms.setdefault(e["term"], []).append({**e, "corpus": name})
-        index_path = root / "docs" / "index.json"
-        if index_path.exists():
-            try:
-                index = json.loads(index_path.read_text())
-                count = sum(add(_doc_from_index_entry(e, name, root))
-                            for e in index.get("docs", []))
-                LOG.info("loaded corpus '%s' from index.json: %d docs", name, count)
-                continue
-            except DuplicateIdError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning("index.json read failed for corpus '%s', "
-                            "falling back to walk: %s", name, exc)
-        docs_dir = root / "docs"
-        if not docs_dir.exists():
-            LOG.warning("corpus '%s' has no docs/ at %s", name, root)
-            continue
-        count = 0
-        for path in sorted(docs_dir.rglob("*.md")):
-            # Skip meta dirs (docs/_templates/ etc.): underscore-prefixed
-            # DIRECTORY segments only (a file like _schema-reference.md is real).
-            rel = path.relative_to(docs_dir)
-            if any(part.startswith("_") for part in rel.parts[:-1]):
-                continue
-            count += add(_doc_from_markdown(path, name, root))
-        LOG.info("loaded corpus '%s' from filesystem walk: %d docs", name, count)
+        for path in _markdown_paths(root):
+            add(_doc_from_markdown(path, name, root))
     return corpus
 
 
@@ -288,10 +262,6 @@ def tool_get(corpus: Corpus, id: str) -> dict[str, Any]:
     d = corpus.by_id.get(id)
     if d is None:
         return {"error": f"id '{id}' not found", "available_count": len(corpus.by_id)}
-    try:
-        loaded = frontmatter.load(str(d.abs_path))
-    except Exception as exc:  # noqa: BLE001
-        return {"error": f"failed to read {d.abs_path}: {exc}"}
     return {
         "id": d.id,
         "kind": d.kind,
@@ -299,8 +269,9 @@ def tool_get(corpus: Corpus, id: str) -> dict[str, Any]:
         "title": d.title,
         "corpus": d.corpus_name,
         "path": d.rel_path,
-        "frontmatter": dict(loaded.metadata),
-        "body": loaded.content,
+        "expired": is_expired(d, date.today()),
+        "frontmatter": dict(d.metadata),
+        "body": d.body,
     }
 
 
@@ -354,13 +325,19 @@ def _specificity(pattern: str) -> tuple[int, int, int]:
     """Score a glob pattern by specificity. Higher = more specific.
 
     Components:
-      (segment_count, literal_chars, -wildcard_penalty)
+      (required_segments, literal_chars, -wildcard_penalty)
     """
     pattern = pattern.replace("\\", "/")
     segs = [s for s in pattern.split("/") if s]
     literal = sum(len(s) for s in segs if "*" not in s and "?" not in s)
     wildcards = sum(s.count("*") + s.count("?") + s.count("[") for s in segs)
-    return (len(segs), literal, -wildcards)
+    # A recursive wildcard can consume zero segments, so adds no depth.
+    return (sum(s != "**" for s in segs), literal, -wildcards)
+
+
+def _best_match(patterns: list[str], path: str) -> str | None:
+    matching = sorted(p for p in patterns if _glob_matches(p, path))
+    return max(matching, key=_specificity, default=None)
 
 
 def tool_resolve_path(corpus: Corpus, path: str) -> list[dict[str, Any]]:
@@ -372,12 +349,11 @@ def tool_resolve_path(corpus: Corpus, path: str) -> list[dict[str, Any]]:
     matches: list[tuple[tuple[int, int, int], CorpusDoc, str]] = []
     norm = path.replace("\\", "/").lstrip("/")
     for d in corpus.docs():
-        if d.kind == DOC_KIND_ARCHIVE:
-            continue  # archive entries don't "govern" current code
-        for pattern in d.applies_to:
-            if _glob_matches(pattern, norm):
-                matches.append((_specificity(pattern), d, pattern))
-                break
+        if not is_governing(d):
+            continue
+        pattern = _best_match(d.applies_to, norm)
+        if pattern is not None:
+            matches.append((_specificity(pattern), d, pattern))
     matches.sort(key=lambda t: (
         -t[0][0], -t[0][1], -t[0][2], t[1].subproject, t[1].id
     ))
@@ -400,11 +376,8 @@ def tool_resolve_path(corpus: Corpus, path: str) -> list[dict[str, Any]]:
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
-def _load_body(d: CorpusDoc) -> str | None:
-    try:
-        return frontmatter.load(str(d.abs_path)).content
-    except Exception:  # noqa: BLE001
-        return None
+def _load_body(d: CorpusDoc) -> str:
+    return d.body
 
 
 def _split_sections(body: str) -> list[tuple[str, str]]:
@@ -483,7 +456,7 @@ def tool_get_section(corpus: Corpus, id: str, section: str) -> dict[str, Any]:
     heading, text = hit[0]
     return {
         "id": id, "corpus": d.corpus_name, "title": d.title,
-        "section": heading, "found": True,
+        "section": heading, "found": True, "expired": is_expired(d, date.today()),
         "body": text, "tokens": _estimate_tokens(text),
     }
 
@@ -496,7 +469,7 @@ def _scored_docs(corpus: Corpus, query: str, *, archive_only: bool,
     qterms = set(_tokenize(query))
     rows: list[tuple[float, CorpusDoc, str, str]] = []
     for d in corpus.docs():
-        if (d.kind == DOC_KIND_ARCHIVE) != archive_only:
+        if (d.kind != DOC_KIND_ARCHIVE if archive_only else not is_governing(d)):
             continue
         if subproject is not None and d.subproject != subproject:
             continue
@@ -558,7 +531,7 @@ def _compose_candidates(corpus: Corpus, question: str | None, path: str | None,
     if tags:
         tagset = {t.lower() for t in tags}
         for d in corpus.docs():
-            if d.kind != DOC_KIND_ARCHIVE and tagset & {t.lower() for t in d.tags}:
+            if is_governing(d) and tagset & {t.lower() for t in d.tags}:
                 ordered.append(d.id)
     if question:
         for s in tool_search_live(corpus, question):
@@ -585,6 +558,10 @@ def tool_compose_context(corpus: Corpus, question: str | None = None,
     chosen section fits, degrade to a precedence-ranked ID list — NEVER a
     mid-section truncation, NEVER a whole-corpus dump."""
     candidates = _compose_candidates(corpus, question, path, tags)
+    return _assemble(candidates, question, path, tags, budget_tokens)
+
+
+def _assemble(candidates, question, path, tags, budget_tokens):
     if not candidates:
         return {"mode": "id_list", "query": {"question": question, "path": path,
                 "tags": tags}, "budget_tokens": budget_tokens,
@@ -618,7 +595,8 @@ def tool_compose_context(corpus: Corpus, question: str | None = None,
             continue
         used += cost
         assembled.append({"id": d.id, "corpus": d.corpus_name, "title": d.title,
-                          "section": heading, "body": text, "tokens": cost})
+                          "section": heading, "body": text, "tokens": cost,
+                          "expired": is_expired(d, date.today())})
         for ref in d.related:
             if ref not in {r["ref"] for r in related}:
                 related.append({"ref": ref})
@@ -687,13 +665,6 @@ def tool_resolve_term(corpus: Corpus, term: str,
 # ---------------------------------------------------------------------------
 
 @dataclass
-class SliceRef:
-    """One entry in the island slice registry (.island-slices.json)."""
-    name: str
-    root: Path
-
-
-@dataclass
 class Federation:
     """The umbrella slice's view of every slice in the island."""
     slices: dict[str, Corpus] = field(default_factory=dict)   # name -> loaded
@@ -702,41 +673,28 @@ class Federation:
     signatures: dict[str, str] = field(default_factory=dict)   # name -> sig
 
     def reload_if_stale(self) -> list[str]:
-        """Re-load any slice whose corpus content changed since last load
-        (mtime-based). Returns the names reloaded. This is the PoC's update
-        path — no restart needed — and is model/transport-agnostic."""
-        reloaded: list[str] = []
+        """Quarantine failed sources and retry them even if old bytes return."""
+        changed = []
         for ref in self.refs:
-            if not ref.root.exists():
-                if ref.name in self.slices:
-                    del self.slices[ref.name]
-                    if ref.name not in self.unreachable:
-                        self.unreachable.append(ref.name)
-                    reloaded.append(ref.name)
-                continue
-            sig = corpus_signature(ref.root)
-            if sig != self.signatures.get(ref.name):
-                try:
-                    self.slices[ref.name] = _load_slice(ref)
-                    self.signatures[ref.name] = sig
-                    if ref.name in self.unreachable:
-                        self.unreachable.remove(ref.name)
-                    reloaded.append(ref.name)
-                except Exception as exc:  # noqa: BLE001
-                    LOG.warning("reload of slice '%s' failed: %s", ref.name, exc)
-        return reloaded
-
-
-def parse_registry(registry_path: Path) -> list[SliceRef]:
-    """Read .island-slices.json; resolve slice roots relative to its location."""
-    data = json.loads(registry_path.read_text())
-    base = registry_path.resolve().parent
-    refs: list[SliceRef] = []
-    for entry in data.get("slices", []):
-        name = entry["name"]
-        root = (base / entry["root"]).resolve()
-        refs.append(SliceRef(name=name, root=root))
-    return refs
+            try:
+                if ref.shared and not (ref.root / "docs").is_dir():
+                    raise FileNotFoundError(str(ref.root / "docs"))
+                if ref.name in self.signatures and self.signatures[ref.name] == corpus_signature(ref.root):
+                    continue
+                fresh = _load_slice(ref)
+                self.slices[ref.name] = fresh
+                self.signatures[ref.name] = fresh.signatures[ref.name]
+                if ref.name in self.unreachable:
+                    self.unreachable.remove(ref.name)
+                changed.append(ref.name)
+            except Exception as exc:
+                if ref.name not in self.unreachable:
+                    LOG.warning("slice %s unavailable: %s", ref.name, exc)
+                    self.unreachable.append(ref.name)
+                    changed.append(ref.name)
+                self.slices.pop(ref.name, None)
+                self.signatures.pop(ref.name, None)
+        return changed
 
 
 def _load_slice(ref: SliceRef) -> Corpus:
@@ -750,18 +708,7 @@ def _load_slice(ref: SliceRef) -> Corpus:
 
 def load_federation(registry: list[SliceRef]) -> Federation:
     fed = Federation(refs=list(registry))
-    for ref in registry:
-        if not ref.root.exists():
-            LOG.warning("slice '%s' unreachable: root missing %s",
-                        ref.name, ref.root)
-            fed.unreachable.append(ref.name)
-            continue
-        try:
-            fed.slices[ref.name] = _load_slice(ref)
-            fed.signatures[ref.name] = corpus_signature(ref.root)
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("slice '%s' unreachable: %s", ref.name, exc)
-            fed.unreachable.append(ref.name)
+    fed.reload_if_stale()
     return fed
 
 
@@ -789,55 +736,82 @@ def _envelope(fed: Federation, results: Any) -> dict[str, Any]:
 def fed_list(fed: Federation, subproject: str | None = None,
              kind: str | None = None, include_archive: bool = False
              ) -> dict[str, Any]:
-    """Federated docs.list — concat across slices, dedupe by id, sort."""
-    seen: dict[str, dict[str, Any]] = {}
-    for corpus in fed.slices.values():
-        for summary in tool_list(corpus, subproject, kind, include_archive):
-            seen.setdefault(summary["id"], summary)
-    merged = sorted(seen.values(),
-                    key=lambda s: (s["kind"], s["subproject"], s["id"]))
+    """Keep distinct sources even when they use the same local ID."""
+    merged = [d for c in fed.slices.values()
+              for d in tool_list(c, subproject, kind, include_archive)]
+    merged.sort(key=lambda d: (d["kind"], d["subproject"], d["id"], d["corpus"]))
     return _envelope(fed, merged)
 
 
-def fed_get(fed: Federation, id: str) -> dict[str, Any]:
-    """Federated docs.get — first non-error result across slices."""
-    for corpus in fed.slices.values():
-        r = tool_get(corpus, id)
-        if "error" not in r:
-            r["slice_status"] = _slice_status(fed)
-            r["partial"] = bool(fed.unreachable)
-            return r
-    return {
-        "error": f"id '{id}' not found in any slice",
-        "slice_status": _slice_status(fed),
-        "partial": bool(fed.unreachable),
-    }
+def _read(fed: Federation, id: str, corpus: str | None, section: str | None) -> dict:
+    sources = [name for name, c in fed.slices.items()
+               if (corpus is None or name == corpus) and id in c.by_id]
+    if len(sources) > 1:
+        result = {"error": "ambiguous_id", "corpora": sources}
+    elif not sources:
+        result = {"error": f"id '{id}' not found"}
+    else:
+        selected = fed.slices[sources[0]]
+        result = (tool_get(selected, id) if section is None
+                  else tool_get_section(selected, id, section))
+    return {**result, "slice_status": _slice_status(fed),
+            "partial": bool(fed.unreachable) if corpus is None else corpus in fed.unreachable}
 
 
-def fed_resolve_path(fed: Federation, path: str) -> dict[str, Any]:
-    """Federated docs.resolve_path — gather matches across slices, re-rank
-    globally by glob specificity (most specific first)."""
-    matches: list[dict[str, Any]] = []
-    for corpus in fed.slices.values():
-        matches.extend(tool_resolve_path(corpus, path))
-    matches.sort(key=lambda m: (
-        -_specificity(m["matched_glob"])[0],
-        -_specificity(m["matched_glob"])[1],
-        -_specificity(m["matched_glob"])[2],
-        m["subproject"], m["id"],
-    ))
-    return _envelope(fed, matches)
+def fed_get(fed: Federation, id: str, corpus: str | None = None) -> dict:
+    return _read(fed, id, corpus, None)
 
 
-def fed_get_section(fed: Federation, id: str, section: str) -> dict[str, Any]:
-    """Federated docs.get_section — first non-error across slices."""
-    for corpus in fed.slices.values():
-        r = tool_get_section(corpus, id, section)
-        if "error" not in r:
-            r["partial"] = bool(fed.unreachable)
-            return r
-    return {"error": f"id '{id}' not found in any slice",
-            "slice_status": _slice_status(fed), "partial": bool(fed.unreachable)}
+def fed_get_section(fed: Federation, id: str, section: str,
+                    corpus: str | None = None) -> dict:
+    return _read(fed, id, corpus, section)
+
+
+def _target(refs: list[SliceRef], path: str, selected: str | None):
+    projects = [r for r in refs if not r.shared]
+    relative = Path(path.replace(chr(92), "/"))
+    if relative.is_absolute() or ".." in relative.parts:
+        return None, None
+    if selected is not None:
+        return next((r for r in projects if r.name == selected), None), relative.as_posix()
+    if projects and (base := projects[0].registry_root):
+        target = owner(refs, base / relative)
+        if target is not None and not target.shared:
+            return target, (base / relative).relative_to(target.root).as_posix()
+    if len(projects) == 1:
+        return projects[0], relative.as_posix()
+    return None, None
+
+
+def fed_resolve_path(fed: Federation, path: str, slice: str | None = None) -> dict:
+    """Match the receiving file against its branch, nearest source first."""
+    target, rel = _target(fed.refs, path, slice)
+    if target is None:
+        return {**_envelope(fed, []), "error": "slice_required", "partial": True,
+                "available_slices": [r.name for r in fed.refs if not r.shared]}
+    chain = [r.name for r in fed.refs if r.shared] + lineage(fed.refs, target.name)
+    missing = [name for name in chain if name not in fed.slices]
+    matches = []
+    for depth, name in reversed(list(enumerate(chain))):
+        if name in missing:
+            continue
+        source = fed.slices[name]
+        for hit in tool_resolve_path(source, rel):
+            doc = source.by_id[hit["id"]]
+            location = doc.abs_path
+            if target.registry_root and location.is_relative_to(target.registry_root):
+                location = location.relative_to(target.registry_root)
+            matches.append({**hit, "document_path": location.as_posix(),
+                            "inherited": name != target.name, "depth": depth})
+    shared = {r.name for r in fed.refs if r.shared}
+    if missing:
+        coverage = "incomplete"
+    elif any(hit["corpus"] not in shared for hit in matches):
+        coverage = "project"
+    else:
+        coverage = "shared_only" if matches else "uncovered"
+    return {**_envelope(fed, matches), "lineage": chain, "slice": target.name,
+            "coverage": coverage, "partial": bool(missing), "unavailable": missing}
 
 
 def fed_search_live(fed: Federation, query: str, subproject: str | None = None,
@@ -862,7 +836,9 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
     the vocabulary-mismatch case re-ranking exists for. If re-ranking fails, the
     plain lexical results come back, with `rerank.status: failed`."""
     import rerank  # local: the offline server never loads the network module
-    corpora = list(ctx.slices.values()) if isinstance(ctx, Federation) else [ctx]
+    shared = {r.name for r in ctx.refs if r.shared} if isinstance(ctx, Federation) else set()
+    corpora = ([c for name, c in ctx.slices.items() if name not in shared]
+               if isinstance(ctx, Federation) else [ctx])
     rows = [r for c in corpora
             for r in _scored_docs(c, query, archive_only=False,
                                   subproject=subproject, kind=kind)]
@@ -873,6 +849,10 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
     if meta["status"] != "ok":  # lexical fallback: drop the zero-score padding
         hits = [h for h in hits if h["score"] > 0]
     if isinstance(ctx, Federation):
+        if shared:
+            meta["excluded_sources"] = sorted(shared)
+            if not meta.get("governing_doc_found"):
+                meta["governing_doc_found"] = None
         return {**_envelope(ctx, hits), "rerank": meta}
     return {"results": hits, "rerank": meta}
 
@@ -889,22 +869,36 @@ def fed_search_archive(fed: Federation, query: str, feature: str | None = None,
 
 def fed_compose_context(fed: Federation, question: str | None = None,
                         path: str | None = None, tags: list[str] | None = None,
-                        budget_tokens: int = 8000) -> dict[str, Any]:
-    """Federated docs.compose_context — gather candidates across ALL slices,
-    assemble under one global budget. Each section body comes from its owning
-    slice (slice boundary respected); the budget is enforced globally so the
-    bundle stays 'just enough' across the whole island."""
-    # Build a transient merged view for candidate gathering + section fetch.
-    # (Respects slices: every doc still carries its owning corpus_name.)
-    merged = Corpus()
-    for corpus in fed.slices.values():
-        for did, d in corpus.by_id.items():
-            merged.by_id.setdefault(did, d)
-    result = tool_compose_context(merged, question=question, path=path,
-                                  tags=tags, budget_tokens=budget_tokens)
-    result["slice_status"] = _slice_status(fed)
-    result["partial"] = bool(fed.unreachable)
-    return result
+                        budget_tokens: int = 8000, slice: str | None = None) -> dict:
+    """Use the same branch and order as resolve_path, preserving source identity."""
+    candidates = {}
+    if path or slice is not None:
+        scoped = fed_resolve_path(fed, path or ".", slice)
+        if "error" in scoped:
+            return scoped
+        names = scoped["lineage"][::-1]
+        hits = scoped.pop("results")
+        scoped["references"] = hits if path else []
+        if not path:
+            scoped.pop("coverage")
+        for hit in scoped["references"]:
+            name, key = hit["corpus"], hit["id"]
+            candidates[name, key] = fed.slices[name].by_id[key]
+    else:
+        scoped = {"partial": bool(fed.unreachable), "slice_status": _slice_status(fed)}
+        names = list(fed.slices)
+    sources = [fed.slices[n] for n in names if n in fed.slices]
+    if tags:
+        for c in sources:
+            for d in _compose_candidates(c, None, None, tags):
+                candidates.setdefault((d.corpus_name, d.id), d)
+    if question:
+        ranked = [row for c in sources
+                  for row in _scored_docs(c, question, archive_only=False) if row[0] > 0]
+        for _, d, _, _ in sorted(ranked, key=_rank_key)[:10]:
+            candidates.setdefault((d.corpus_name, d.id), d)
+    return {**_assemble(list(candidates.values()), question, path, tags, budget_tokens),
+            **scoped}
 
 
 def fed_resolve_term(fed: Federation, term: str,
@@ -985,7 +979,7 @@ TOOLS: list[Tool] = [
         inputSchema={
             "type": "object",
             "required": ["id"],
-            "properties": {"id": {"type": "string"}},
+            "properties": {"corpus": {"type": "string"}, "id": {"type": "string"}},
         },
     ),
     Tool(
@@ -996,7 +990,7 @@ TOOLS: list[Tool] = [
         inputSchema={
             "type": "object",
             "required": ["id", "section"],
-            "properties": {
+            "properties": {"corpus": {"type": "string"},
                 "id": {"type": "string"},
                 "section": {"type": "string"},
             },
@@ -1041,14 +1035,13 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="docs.resolve_path",
-        description="Return docs whose applies_to globs match the given path, "
-                    "ordered by glob specificity (most specific first). The "
-                    "closest-wins precedence surface — use this when editing "
-                    "a file to find applicable specs.",
+        description="Give a registry-relative path or slice plus slice-relative path. "
+                    "Returns matching rules nearest first, including inherited rules, "
+                    "with document_path and corpus. Pass corpus and id to docs.get.",
         inputSchema={
             "type": "object",
             "required": ["path"],
-            "properties": {"path": {"type": "string"}},
+            "properties": {"slice": {"type": "string"}, "path": {"type": "string"}},
         },
     ),
     Tool(
@@ -1078,7 +1071,7 @@ TOOLS: list[Tool] = [
                     "not just 'authentication') so the right doc is gathered.",
         inputSchema={
             "type": "object",
-            "properties": {
+            "properties": {"slice": {"type": "string"},
                 "question": {"type": "string"},
                 "path": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -1112,15 +1105,27 @@ def with_reranked_search(tools: list[Tool], dispatch: dict, reranker: Any
     return tools, dispatch
 
 
+def _direct(corpus, args, tool, selector):
+    """Direct mode has no implicit ancestors. Honor explicit source selectors."""
+    options = dict(args)
+    name = options.pop(selector, None)
+    if name is not None:
+        if name not in corpus.corpora:
+            return {"error": "unknown corpus"}
+        corpus = Corpus(by_id={k: d for k, d in corpus.by_id.items() if d.corpus_name == name},
+                        corpora={name: corpus.corpora[name]})
+    return tool(corpus, **options)
+
+
 TOOL_DISPATCH = {
     "docs.list": lambda corpus, args: tool_list(corpus, **args),
-    "docs.get": lambda corpus, args: tool_get(corpus, **args),
-    "docs.get_section": lambda corpus, args: tool_get_section(corpus, **args),
+    "docs.get": lambda corpus, args: _direct(corpus, args, tool_get, "corpus"),
+    "docs.get_section": lambda corpus, args: _direct(corpus, args, tool_get_section, "corpus"),
     "docs.search_live": lambda corpus, args: tool_search_live(corpus, **args),
     "docs.search_archive": lambda corpus, args: tool_search_archive(corpus, **args),
-    "docs.resolve_path": lambda corpus, args: tool_resolve_path(corpus, **args),
+    "docs.resolve_path": lambda corpus, args: _direct(corpus, args, tool_resolve_path, "slice"),
     "docs.resolve_term": lambda corpus, args: tool_resolve_term(corpus, **args),
-    "docs.compose_context": lambda corpus, args: tool_compose_context(corpus, **args),
+    "docs.compose_context": lambda corpus, args: _direct(corpus, args, tool_compose_context, "slice"),
 }
 
 
@@ -1158,6 +1163,8 @@ def build_server(ctx: Any, dispatch: dict | None = None,
                     LOG.info("reloaded stale slices before %s: %s", name, changed)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("reload check failed: %s", exc)
+                return [TextContent(type="text", text=json.dumps(
+                    {"error": str(exc), "partial": True}))]
         impl = dispatch.get(name)
         try:
             if impl is not None:

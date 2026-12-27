@@ -262,3 +262,12 @@ def test_serve_rerank_lists_the_full_surface(monkeypatch, island, capsys):
     assert mb.main() == 0
     out = capsys.readouterr().out
     assert "docs.search_live" in out and "[STUB]" not in out
+
+
+def test_only_active_governs(commerce_path):
+    from conftest import write_rule
+    write_rule(commerce_path.parent / "catalog", "catalog", "widget", status="draft")
+    rec = Recorder({})
+    mb.search_live_reranked(_fed(commerce_path.parent), rerank.Reranker(rec), "widget")
+    assert {card["title"] for card in rec.cards} == {
+        "payment-attempt", "validate-request", "refund-reason", "retry-id"}

@@ -8,20 +8,69 @@ and behaves exactly as before.
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import memo_bank as mb  # noqa: E402
+SHARED_ROOTS = {"@environment": "environment_rules_root", "@island": "rules_root"}
+
+
+@dataclass(frozen=True)
+class SliceRef:
+    name: str
+    root: Path
+    parent: str | None = None
+    registry_root: Path | None = None
+
+    @property
+    def shared(self) -> bool:
+        return self.name in SHARED_ROOTS
+
+
+def lineage(refs: list[SliceRef], target: str) -> list[str]:
+    """Project through target, regardless of declaration order or disk layout."""
+    parents = {r.name: r.parent for r in refs if not r.shared}
+    chain = []
+    seen = set()
+    name = target
+    while name is not None:
+        if name in seen:
+            raise ValueError(f"parent cycle in {target}: {' -> '.join(chain + [name])}")
+        if name not in parents:
+            raise ValueError(f"{target}: unknown parent or slice {name!r}")
+        seen.add(name)
+        chain.append(name)
+        name = parents[name]
+    return chain[::-1]
+
+
+def _refs(data: dict, base: Path) -> list[SliceRef]:
+    refs = [SliceRef(name, (base / data[key]).resolve(), registry_root=base)
+            for name, key in SHARED_ROOTS.items() if data.get(key)]
+    names = set(SHARED_ROOTS)
+    for entry in data.get("slices", []):
+        name = entry["name"]
+        if not isinstance(name, str) or not name or name in names:
+            raise ValueError(f"duplicate, invalid or reserved slice name: {name!r}")
+        names.add(name)
+        parent = entry.get("parent")
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError(f"{name}: invalid parent {parent!r}")
+        refs.append(SliceRef(name, (base / entry["root"]).resolve(), parent, base))
+    for ref in refs:
+        if not ref.shared:
+            lineage(refs, ref.name)
+    return refs
+
+
+def parse_registry(registry_path: Path) -> list[SliceRef]:
+    return load(registry_path).slices
 
 
 @dataclass
 class ProjectConfig:
     registry_path: Path
     island: str
-    slices: list  # list[mb.SliceRef]
+    slices: list[SliceRef]
     source_globs: list[str]
     benchmark_tasks_path: Path | None
     # gold_queries_path and schema_path are part of the adoption contract (a new
@@ -43,9 +92,19 @@ def load(registry_path: Path) -> ProjectConfig:
     return ProjectConfig(
         registry_path=registry_path,
         island=data.get("island", "island"),
-        slices=mb.parse_registry(registry_path),
+        slices=_refs(data, base),
         source_globs=list(data.get("source_globs") or ["src/**"]),
         benchmark_tasks_path=_resolve(ev.get("benchmark_tasks")),
         gold_queries_path=_resolve(ev.get("gold_queries")),
         schema_path=_resolve(data.get("schema")),
     )
+
+
+def owner(refs: list[SliceRef], absolute: Path) -> SliceRef | None:
+    """Deepest registered root, including offline slices and shared rule roots."""
+    matches = [r for r in refs if absolute.is_relative_to(r.root)]
+    if not matches:
+        return None
+    depth = max(len(r.root.parts) for r in matches)
+    deepest = [r for r in matches if len(r.root.parts) == depth]
+    return deepest[0] if len(deepest) == 1 else None

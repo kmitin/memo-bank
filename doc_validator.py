@@ -13,6 +13,10 @@ build", never "warn".
 from __future__ import annotations
 
 import argparse
+import io
+import os
+import subprocess
+import tempfile
 import json
 import re
 import sys
@@ -23,6 +27,8 @@ from typing import Iterable
 
 import frontmatter
 import yaml
+
+from project_config import SliceRef, owner
 
 KINDS = {"spec", "state", "archive", "term", "note", "prob", "dec"}
 LIVE_KINDS = {"spec", "state"}
@@ -38,7 +44,10 @@ REQUIRED_COMMON = ["id", "kind", "subproject", "title", "owner",
                    "status", "last_reviewed", "applies_to", "tags",
                    "related", "indexed"]
 REQUIRED_ARCHIVE = ["feature", "date", "produced", "superseded_by"]
+# The subproject enum is the island's slice names (see load_subprojects); this
+# default applies only to a corpus with no .island-slices.json above it.
 SUBPROJECTS = {"umbrella", "server", "frontend", "game-app"}
+REGISTRY_FILE = ".island-slices.json"
 
 
 @dataclass
@@ -80,6 +89,43 @@ class Registry:
             return False
         kind, doc_id = ref.split(":", 1)
         return (kind, doc_id) in self.by_kind_id
+
+
+def find_island_registry(start: Path) -> Path | None:
+    """The nearest .island-slices.json at or above `start`, or None.
+
+    Nested sub-repos are crossed on purpose: a slice root may be its own git
+    repo inside the island, as the pre-commit hook's own island lookup assumes.
+    """
+    for d in (start, *start.parents):
+        if (d / REGISTRY_FILE).is_file():
+            return d / REGISTRY_FILE
+    return None
+
+
+def load_subprojects(corpus_root: Path) -> set[str]:
+    """The island's declared subproject enum: one value per registry slice.
+
+    `corpus_root` may be the island root or a slice root nested under it, so
+    the registry is the nearest one at or above it. None found -> SUBPROJECTS.
+    """
+    registry = find_island_registry(corpus_root)
+    if registry is None:
+        return set(SUBPROJECTS)
+    from project_config import parse_registry
+    return validation_scope(corpus_root, parse_registry(registry))[0]
+
+
+def validation_scope(root, refs):
+    """Shared rules can target any consumer. Parent patterns can target children."""
+    from project_config import lineage
+    for ref in refs:
+        if ref.shared and root == ref.root:
+            return {ref.name}, None
+    owners = {r.name for r in refs if r.root == root}
+    children = [r.root for r in refs if not r.shared
+                and owners.intersection(lineage(refs, r.name)[:-1])]
+    return {r.name for r in refs if not r.shared}, [root, *children]
 
 
 def parse_frontmatter_md(path: Path) -> Doc | None:
@@ -217,7 +263,24 @@ def build_registry(root: Path) -> tuple[Registry, list[Issue]]:
     return reg, issues
 
 
-def validate_doc(doc: Doc, reg: Registry, corpus_root: Path | None = None) -> list[Issue]:
+def _matches_consumer(root: Path, pattern: str, refs: list[SliceRef]) -> bool:
+    # Before Python 3.13, a trailing ** alone yields directories only.
+    if pattern.split("/")[-1] == "**":
+        pattern += "/*"
+    for path in root.glob(pattern):
+        if not path.is_file():
+            continue
+        consumer = owner(refs, path)
+        if consumer is None or consumer.root == root:
+            return True
+    return False
+
+
+def validate_doc(doc: Doc, reg: Registry, corpus_root: Path | None = None,
+                 subprojects: set[str] | None = None,
+                 match_roots: list[Path] | None = None, shared: bool = False,
+                 refs: list[SliceRef] | None = None) -> list[Issue]:
+    """Schema-check one doc. `subprojects` is the allowed enum; None -> SUBPROJECTS."""
     issues: list[Issue] = []
     m = doc.meta
 
@@ -249,9 +312,10 @@ def validate_doc(doc: Doc, reg: Registry, corpus_root: Path | None = None) -> li
 
     # subproject
     sub = m.get("subproject")
-    if sub and sub not in SUBPROJECTS:
+    subs = SUBPROJECTS if subprojects is None else subprojects
+    if sub and sub not in subs:
         issues.append(Issue("error", doc.path,
-                            f"subproject '{sub}' not in {sorted(SUBPROJECTS)}"))
+                            f"subproject '{sub}' not in {sorted(subs)}"))
 
     # indexed semantics
     indexed = m.get("indexed")
@@ -303,8 +367,13 @@ def validate_doc(doc: Doc, reg: Registry, corpus_root: Path | None = None) -> li
                     break
                 root = root.parent
         for pattern in m.get("applies_to") or []:
-            matches = list(root.glob(pattern))
-            if not matches:
+            if (not isinstance(pattern, str) or not pattern or Path(pattern).is_absolute()
+                    or ".." in Path(pattern).parts or "\\" in pattern
+                    or any("**" in part and part != "**" for part in pattern.split("/"))):
+                issues.append(Issue("error", doc.path, f"invalid applies_to glob: {pattern!r}"))
+                continue
+            if not shared and not any(_matches_consumer(r, pattern, refs or [])
+                                      for r in match_roots or [root]):
                 issues.append(Issue("error", doc.path,
                                     f"applies_to: '{pattern}' matches "
                                     f"zero files under {root}"))
@@ -392,6 +461,104 @@ def build_index(root: Path, reg: Registry) -> dict:
     }
 
 
+def _git(root: Path, *args: str, data: bytes | None = None) -> bytes:
+    return subprocess.run(["git", "-C", str(root), *args], input=data, check=True,
+                          stdout=subprocess.PIPE).stdout
+
+
+def _snapshot(root: Path, tree: Path) -> None:
+    """Materialize regular staged paths. Only docs and registry need their bytes.
+
+    Source globs only require a path. Avoid reading large unrelated source files,
+    executing checkout filters or following staged symlinks out of the snapshot.
+    """
+    blobs = []
+    for record in _git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not record:
+            continue
+        header, raw = record.split(b"\t", 1)
+        mode, oid, stage = header.split()
+        if stage != b"0":
+            raise ValueError(f"unmerged path {os.fsdecode(raw)}")
+        if mode not in (b"100644", b"100755"):
+            continue
+        rel = Path(os.fsdecode(raw))
+        path = tree / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if rel.name == REGISTRY_FILE or (rel.suffix == ".md" and
+                                          {"docs", ".haft"}.intersection(rel.parts)):
+            blobs.append((oid, path))
+        else:
+            path.touch()
+    if blobs:
+        stream = io.BytesIO(_git(root, "cat-file", "--batch",
+                                 data=b"".join(oid + b"\n" for oid, _ in blobs)))
+        for _, path in blobs:
+            size = int(stream.readline().split()[-1])
+            path.write_bytes(stream.read(size))
+            if stream.read(1) != b"\n":
+                raise ValueError("incomplete Git snapshot")
+
+
+def validate_staged(root: Path, registry: Path) -> int:
+    """Validate all touched roots before updating any generated Git entries."""
+    from dataclasses import replace
+    from project_config import parse_registry
+
+    root, registry = root.resolve(), registry.resolve()
+    try:
+        paths = _git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
+        docs = [Path(os.fsdecode(p)) for p in paths.split(b"\0") if p.endswith(b".md")]
+        if not docs:
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp).resolve()
+            _snapshot(root, tree)
+            # A parent registry can belong to a different Git repository.
+            if registry.is_relative_to(root):
+                staged_registry = tree / registry.relative_to(root)
+                if staged_registry.exists():
+                    registry = staged_registry
+            refs = parse_registry(registry)
+            refs = [replace(r, root=tree / r.root.relative_to(root))
+                    if r.root.is_relative_to(root) else r for r in refs]
+            roots = {r.root for r in refs if r.root.is_relative_to(tree)}
+            roots.add(tree)
+            pending = {}
+            for source in sorted(roots):
+                if not any((tree / p).is_relative_to(source / "docs") for p in docs):
+                    continue
+                index = source / "docs/index.json"
+                if _validate(source, refs, index):
+                    return 1
+                pending[index.relative_to(tree)] = index.read_bytes()
+
+            # Publish the entire batch in one Git index transaction. Leave any
+            # local edits to a generated file alone, just like edits to Markdown.
+            updates = bytearray()
+            refresh = []
+            dirty = set(_git(root, "diff", "--name-only", "-z").split(b"\0"))
+            tracked = set(_git(root, "ls-files", "-z").split(b"\0"))
+            for rel, content in pending.items():
+                dest = root / rel
+                if dest.resolve() != dest:
+                    raise ValueError(f"cannot update symlinked index {rel}")
+                raw = os.fsencode(rel)
+                oid = _git(root, "hash-object", "-w", "--stdin", data=content).strip()
+                updates.extend(b"100644 " + oid + b"\t" + raw + b"\0")
+                if raw not in dirty and (raw in tracked or not dest.exists()):
+                    refresh.append((dest, content))
+            if updates:
+                _git(root, "update-index", "-z", "--index-info", data=bytes(updates))
+            for dest, content in refresh:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content)
+        return 0
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"staged validation failed: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", default=".",
@@ -402,11 +569,24 @@ def main(argv: list[str] | None = None) -> int:
         "--index", metavar="PATH", type=Path, default=None,
         help="also write docs/index.json to PATH (only on validator pass)",
     )
+    parser.add_argument("--staged", action="store_true", help="validate and index staged docs")
+    parser.add_argument("--registry", type=Path, help="override enclosing project registry")
     args = parser.parse_args(argv)
-    root: Path = args.root.resolve()
+    root = args.root.resolve()
+    registry = args.registry or find_island_registry(root)
+    if args.staged:
+        if not registry or args.index:
+            parser.error("--staged needs a registry and selects index locations automatically")
+        return validate_staged(root, registry)
+    from project_config import parse_registry
+    return _validate(root, parse_registry(registry) if registry else None, args.index, args.quiet)
 
+
+def _validate(root: Path, refs, index_path: Path | None, quiet: bool = False) -> int:
     reg, registry_issues = build_registry(root)
     issues = list(registry_issues)
+    subprojects, roots = (validation_scope(root, refs)
+                          if refs is not None else (SUBPROJECTS, [root]))
 
     for path, source, _kind_override in discover(root):
         if source != "docs":
@@ -416,14 +596,16 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             continue  # already reported
         if doc is not None:
-            issues.extend(validate_doc(doc, reg, corpus_root=root))
+            issues.extend(validate_doc(doc, reg, corpus_root=root,
+                                       subprojects=subprojects, match_roots=roots,
+                                       shared=roots is None, refs=refs))
 
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level == "warn"]
 
     for i in errors:
         print(i, file=sys.stderr)
-    if not args.quiet:
+    if not quiet:
         for i in warnings:
             print(i, file=sys.stderr)
 
@@ -434,14 +616,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"OK: 0 errors, {len(warnings)} warnings, "
           f"{len(reg.by_kind_id)} docs registered", file=sys.stderr)
 
-    if args.index is not None:
+    if index_path is not None:
         index = build_index(root, reg)
-        args.index.parent.mkdir(parents=True, exist_ok=True)
-        args.index.write_text(
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(
             json.dumps(index, indent=2, sort_keys=False, ensure_ascii=False)
             + "\n"
         )
-        print(f"wrote {args.index} "
+        print(f"wrote {index_path} "
               f"({index['stats']['docs_count']} docs, "
               f"{index['stats']['haft_count']} haft carriers)",
               file=sys.stderr)

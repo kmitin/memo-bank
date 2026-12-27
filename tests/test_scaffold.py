@@ -5,6 +5,9 @@ only its own config, corpus and templates — nothing engine-shaped — so it ca
 carry a forked engine that ages independently.
 """
 import json
+import os
+import re
+import subprocess
 from pathlib import Path
 
 import scaffold as sc
@@ -54,6 +57,37 @@ def test_makefile_targets_call_the_installed_engine():
     assert "tools/memo-bank" not in mk                        # no vendored engine path
 
 
+def test_makefile_falls_back_to_the_project_venv():
+    mk = sc.render_makefile()
+    assert re.search(r"^MEMOBANK \?= .*\.venv/bin/memobank", mk, re.M), mk
+    # every recipe goes through $(MEMOBANK); a bare `memobank` fails venv-only installs
+    assert not re.search(r"^\tmemobank\b", mk, re.M), mk
+    assert "$(MEMOBANK) validate" in mk
+
+
+def test_makefile_can_install_the_hook():
+    mk = sc.render_makefile()
+    assert re.search(r"^install-hooks:", mk, re.M)
+    assert "hooks/pre-commit" in mk
+
+
+def test_agents_md_only_names_make_targets_the_makefile_defines():
+    tmpl = (ENGINE / "templates" / "AGENTS.template.md").read_text()
+    out = sc.render_agents(tmpl, "p", [("umbrella", ".")])
+    referenced = set(re.findall(r"\bmake ([a-z][a-z-]*)", out))
+    defined = set(re.findall(r"^([a-z][a-z-]*):", sc.render_makefile(), re.M))
+    assert referenced, "AGENTS.md should point at the make targets"
+    assert referenced <= defined, f"AGENTS.md names missing targets: {referenced - defined}"
+
+
+def test_spec_template_lists_this_projects_slices_as_the_subproject_enum():
+    tmpl = (ENGINE / "templates" / "spec-template.md").read_text()
+    out = sc.render_spec_template(tmpl, [("umbrella", "."), ("api", "services/api")])
+    enum_line = next(ln for ln in out.splitlines() if ln.strip().startswith("subproject "))
+    assert enum_line.split(None, 1)[1] == "umbrella | api"
+    assert "game-app" not in out
+
+
 def test_dry_run_writes_nothing(tmp_path):
     assert sc.run(tmp_path, "p", [("umbrella", ".")], dry_run=True) == 0
     assert list(tmp_path.iterdir()) == []
@@ -70,3 +104,49 @@ def test_run_prepares_a_project_without_any_engine_code(tmp_path):
     assert not (tmp_path / "memo_bank.py").exists()
     assert not (tmp_path / "tools").exists()
     assert list(tmp_path.rglob("*.py")) == []
+
+
+def test_run_renders_the_spec_template_with_the_slice_names(tmp_path):
+    sc.run(tmp_path, "p", [("umbrella", "."), ("api", "services/api")])
+    tmpl = (tmp_path / "docs/_templates/spec-template.md").read_text()
+    assert "umbrella | api" in tmpl and "game-app" not in tmpl
+
+
+def _git_init(path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+
+
+def test_run_writes_the_hook_and_installs_it_into_git(tmp_path):
+    _git_init(tmp_path)
+    sc.run(tmp_path, "p", [("umbrella", ".")])
+    engine_hook = (ENGINE / "hooks" / "pre-commit").read_text()
+    project_hook = tmp_path / "hooks" / "pre-commit"
+    installed = tmp_path / ".git" / "hooks" / "pre-commit"
+    assert project_hook.read_text() == engine_hook
+    assert installed.read_text() == engine_hook
+    assert os.access(installed, os.X_OK) and os.access(project_hook, os.X_OK)
+
+
+def test_run_without_git_still_writes_the_project_hook(tmp_path):
+    sc.run(tmp_path, "p", [("umbrella", ".")])
+    assert (tmp_path / "hooks" / "pre-commit").exists()
+    assert not (tmp_path / ".git").exists()
+
+
+def test_run_never_clobbers_a_foreign_git_hook(tmp_path):
+    _git_init(tmp_path)
+    mine = tmp_path / ".git" / "hooks" / "pre-commit"
+    mine.write_text("#!/bin/sh\necho my own hook\n")
+    sc.run(tmp_path, "p", [("umbrella", ".")], force=True)
+    assert mine.read_text() == "#!/bin/sh\necho my own hook\n"
+
+
+def test_run_force_replaces_a_stale_memobank_hook(tmp_path):
+    _git_init(tmp_path)
+    stale = tmp_path / ".git" / "hooks" / "pre-commit"
+    stale.write_text("#!/bin/sh\n# memo-bank demand-driven coverage loop\n"
+                     'py="$island/tools/memo-bank/.venv/bin/python"\n')
+    sc.run(tmp_path, "p", [("umbrella", ".")])
+    assert "tools/memo-bank" in stale.read_text()             # no --force: left alone
+    sc.run(tmp_path, "p", [("umbrella", ".")], force=True)
+    assert stale.read_text() == (ENGINE / "hooks" / "pre-commit").read_text()

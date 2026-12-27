@@ -35,13 +35,14 @@ Two ways to reach it:
 ## Pick the entry point by what you have
 
 ### Editing a specific file → `docs_resolve_path` (the common case, ~2 reads)
-1. `docs_resolve_path(<repo-relative path>)` → governing doc id(s), ordered by glob
-   specificity (closest `applies_to` wins).
-2. `docs_get(<top id>)` for the full contract, or `docs_get_section(<id>, <section>)`
-   for one part (e.g. the restrictions).
-3. **Empty result = a coverage gap** — that path is *undocumented*, not
-   unconstrained. Say so plainly; don't fabricate a rule. The project's coverage
-   loop will log it as spec-wanted.
+1. Call `docs_resolve_path` with the registry-relative path or a named `slice` and
+   its relative `path`. Use the explicit form on `slice_required`.
+2. Read the closest match and relevant inherited rules. Pass each result's
+   `corpus` and `id` to `docs_get` or `docs_get_section`. The `document_path`
+   points at the Markdown from the registry directory or an external root.
+3. Check `partial` before declaring a gap. Report unavailable sources.
+   With `shared_only`, follow the inherited rules and flag missing project
+   documentation. With `uncovered`, report the gap without inventing rules.
 
 ### A concept or question → expand first, then `docs_search_live`
 Scoring is **lexical bag-of-words**: order and duplicates don't matter, and there

@@ -122,3 +122,134 @@ def test_index_is_json_serializable(tmp_path):
     root = _tmp_corpus(tmp_path)
     reg, _ = build_registry(root)
     assert json.loads(json.dumps(build_index(root, reg)))["version"] == 1
+
+
+def _spec(root: Path, doc_id: str, tags: list[str], body: str = "",
+          status: str = "active", subproject: str = "umbrella") -> Path:
+    specs = root / "docs" / "specs"
+    specs.mkdir(parents=True, exist_ok=True)
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "x.py").touch()
+    tag_lines = "\n".join(f"  - {t}" for t in tags)
+    path = specs / f"{doc_id}.md"
+    path.write_text(f"""---
+id: {doc_id}
+kind: spec
+subproject: {subproject}
+title: {doc_id}
+owner: test
+status: {status}
+last_reviewed: 2026-09-28
+applies_to:
+  - src/**
+tags:
+{tag_lines}
+related: []
+indexed: true
+---
+
+# {doc_id}
+
+{body}
+""")
+    return path
+
+
+# Subproject enum — one value per slice in the island's .island-slices.json,
+# found from the corpus root upward. No registry -> the legacy default set.
+# ---------------------------------------------------------------------------
+
+def _registry(island: Path, *names: str) -> None:
+    import json
+    slices = [{"name": n, "root": "." if n == "umbrella" else f"services/{n}"}
+              for n in names]
+    (island / ".island-slices.json").write_text(
+        json.dumps({"island": "shop", "version": 1, "slices": slices}))
+
+
+def test_a_subproject_the_registry_declares_passes(tmp_path, capsys):
+    from doc_validator import main
+    _registry(tmp_path, "umbrella", "api")
+    _spec(tmp_path, "orders", [], subproject="api")
+    assert main([str(tmp_path)]) == 0, capsys.readouterr().err
+
+
+def test_a_subproject_the_registry_does_not_declare_fails(tmp_path, capsys):
+    from doc_validator import main
+    _registry(tmp_path, "umbrella", "api")
+    _spec(tmp_path, "orders", [], subproject="game-app")
+    assert main([str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "subproject 'game-app' not in ['api', 'umbrella']" in err, err
+
+
+def test_a_slice_root_uses_the_registry_of_its_enclosing_island(tmp_path, capsys):
+    """Validating a slice root (here a nested sub-repo) walks up to the island."""
+    from doc_validator import main
+    _registry(tmp_path, "umbrella", "api")
+    slice_root = tmp_path / "services" / "api"
+    (slice_root / ".git").mkdir(parents=True)
+    _spec(slice_root, "orders", [], subproject="api")
+    assert main([str(slice_root)]) == 0, capsys.readouterr().err
+
+
+def test_no_registry_falls_back_to_the_default_subprojects(tmp_path, capsys):
+    from doc_validator import SUBPROJECTS, main
+    assert SUBPROJECTS == {"umbrella", "server", "frontend", "game-app"}
+    _spec(tmp_path, "arena", [], subproject="game-app")
+    assert main([str(tmp_path)]) == 0, capsys.readouterr().err
+    _spec(tmp_path, "orders", [], subproject="api")
+    assert main([str(tmp_path)]) == 1
+    assert "subproject 'api' not in" in capsys.readouterr().err
+
+
+def test_inherited_pattern_only_matches_descendant(tmp_path):
+    import json
+    from doc_validator import main
+    (tmp_path / ".island-slices.json").write_text(json.dumps({
+        "slices": [{"name": "client", "root": "client"},
+                   {"name": "app", "root": "app", "parent": "client"}],
+        "rules_root": "rules"}))
+    for owner in ("client", "app"):
+        doc = _spec(tmp_path / owner, "widget", [], subproject=owner)
+        doc.write_text(doc.read_text().replace("src/**", "src/child.py"))
+    (tmp_path / "app/src/child.py").touch()
+    assert main([str(tmp_path / "client")]) == 0
+    (tmp_path / "app/src/child.py").unlink()
+    assert main([str(tmp_path / "app")]) == 1
+    shared = _spec(tmp_path / "rules", "common", [], subproject="'@island'")
+    shared.write_text(shared.read_text().replace("src/**", "lib/**"))
+    assert main([str(tmp_path / "rules")]) == 0
+    shared.write_text(shared.read_text().replace("lib/**", "../outside"))
+    assert main([str(tmp_path / "rules")]) == 1
+
+
+def test_invalid_staged_valid_local(tmp_path):
+    import subprocess
+    from conftest import make_registry, write_rule
+    from doc_validator import main
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+    git("init", "-q")
+    reg = make_registry(tmp_path, [("a", "a", None), ("b", "b", None)])
+    write_rule(tmp_path / "a", "a", "valid")
+    doc = write_rule(tmp_path / "b", "b", "invalid", status="invalid-value")
+    git("add", ".")
+    before = git("ls-files", "-s")
+    doc.write_text(doc.read_text().replace("invalid-value", "active"))
+    assert main([str(tmp_path), "--staged", "--registry", str(reg)]) == 1
+    assert git("ls-files", "-s") == before
+    assert not (tmp_path / "a/docs/index.json").exists()
+
+
+def test_nested_child_uses_consumer_relative_pattern(tmp_path):
+    from conftest import make_registry, write_rule
+    from doc_validator import main
+    make_registry(tmp_path, [("parent", ".", None), ("child", "child", "parent")])
+    src = tmp_path / "child/src"
+    src.mkdir()
+    (src / "a.py").touch()
+    doc = write_rule(tmp_path, "parent", "local", "child/src/a.py")
+    assert main([str(tmp_path)]) == 1
+    doc.write_text(doc.read_text().replace("child/src/a.py", "src/a.py"))
+    assert main([str(tmp_path)]) == 0

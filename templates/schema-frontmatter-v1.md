@@ -46,7 +46,7 @@ Kind-specific extensions append additional fields (see § kind-specific extensio
 | `owner` | string | Author / responsible person. Free-form text; the schema does not require this to be a registered identity. |
 | `status` | enum | Per-kind allowed values — see § status values per kind. |
 | `last_reviewed` | RFC3339 date | The date a human last verified this doc against current code/system state. Used by the quarterly drift audit. |
-| `valid_until` | RFC3339 date | After this date the doc is considered stale and surfaces in drift reports. The validator does NOT fail on staleness — staleness is an observation, not a gate. |
+| `valid_until` | Optional RFC3339 date | After this date the doc is considered stale and surfaces in drift reports. The validator does NOT fail on staleness — staleness is an observation, not a gate. |
 | `applies_to` | list of glob | Paths this doc governs. For `kind: spec | state`: must match ≥1 file. For `kind: archive`: exempt from the reachability check (referenced code may be deleted as part of the work the archive documents). |
 | `tags` | list of string | Keyword list for retrieval. Free-form initially; the validator soft-warns if a tag is novel relative to a tag-glossary file once one exists. |
 | `related` | list of ref | Cross-references to other docs. Format: `<kind>:<id>` (e.g. `spec:auth-protocol`, `state:rollout-status`, `archive:legacy-uploader`, `note:domain-model`). Every entry MUST resolve to an existing doc; 100% resolution is enforced. Empty list is valid. |
@@ -151,3 +151,12 @@ If the validator implementation, when it lands, can parse this file without erro
 ## Pointers
 
 - Term map carrier (optional): `docs/_terms/term-map.md`
+
+## Rule inheritance
+
+A registry can name a shared environment and island corpus. Their reserved
+subproject names are `"@environment"` and `"@island"` respectively. A shared
+pattern is checked for syntax at its source. For project documents each
+pattern must match under the project or a declared descendant. Match patterns
+against the receiving slice's relative path. Parent links can nest to any depth.
+Use `["**"]` for the whole branch. Siblings inherit only common ancestor rules.
