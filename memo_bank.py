@@ -12,6 +12,7 @@ Surface (all eight tools live, in both single-corpus and federation mode):
 Markdown is authoritative. Both serving modes reload changed sources before
 each request without writing to the project.
 
+Search is SQLite FTS5 in memory (see search_index.py); nothing is written to disk.
 Optional `--rerank jev` re-ranks docs.search_live semantically via TypeSafe's
 API (see rerank.py); without it the server makes no network calls.
 
@@ -993,16 +994,21 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="docs.search_live",
-        description="Content search over the HOT corpus (specs + state); "
-                    "archive excluded by construction. Returns ranked pointers "
-                    "(summary + score + snippet), not bodies. SCORING IS LEXICAL "
-                    "(keyword overlap, no embeddings): for a natural-language or "
-                    "topic query, FIRST expand it with domain synonyms and "
-                    "related terms before calling — e.g. 'authentication' -> "
+        description="Content search over the HOT corpus (active specs + state). "
+                    "Returns up to ten ranked pointers, not bodies; `snippet` holds "
+                    "up to three matching lines with their section names. RANKING "
+                    "IS BY WORDS (no embeddings): English word forms match "
+                    "('deploy' finds 'deployed') but synonyms and abbreviations do "
+                    "not ('auth' misses 'authentication'), so FIRST add domain "
+                    "synonyms and related terms — e.g. 'authentication' -> "
                     "'authentication auth login session HMAC signature OIDC JWT "
-                    "token verification'. You (the calling model) do this in your "
-                    "own loop; it sharply improves ranking. If unsure of the "
-                    "corpus's vocabulary, call docs.list first and reuse its tags.",
+                    "token verification'. If unsure of the corpus's vocabulary, "
+                    "call docs.list first and reuse its tags. A doc's exact id "
+                    "comes first. Compare scores within one answer only. `drafts` "
+                    "lists matching unapproved docs: they are not rules, so tell "
+                    "the user one exists instead of following it. "
+                    "`archive_matches` above 0 means docs.search_archive has "
+                    "history on the topic.",
         inputSchema={
             "type": "object",
             "required": ["query"],
@@ -1017,7 +1023,8 @@ TOOLS: list[Tool] = [
         name="docs.search_archive",
         description="Content search over the COLD archive only — a distinct "
                     "tool from search_live (no include_archive flag). Returns "
-                    "ranked pointers, not bodies.",
+                    "ranked pointers with matching lines, not bodies. Ranks by "
+                    "words, like search_live. History explains; it does not govern.",
         inputSchema={
             "type": "object",
             "required": ["query"],
@@ -1077,15 +1084,18 @@ TOOLS: list[Tool] = [
 ]
 
 RERANKED_SEARCH_DESCRIPTION = (
-    "Content search over the HOT corpus (specs + state); archive excluded by "
-    "construction. Returns ranked pointers (summary + score + snippet), not "
-    "bodies. RANKING IS SEMANTIC: candidates are re-ranked by a relevance model, "
+    "Content search over the HOT corpus (active specs + state). Returns up to "
+    "ten ranked pointers, not bodies; `snippet` holds up to three matching lines "
+    "with their section names. RANKING IS SEMANTIC: candidates are re-ranked by a relevance model, "
     "so ask in plain language — no synonym expansion needed. Each hit carries "
     "`relevance` (0-1). `rerank.governing_doc_found: false` means NO hot doc "
     "covers the topic: treat it as undocumented, not unconstrained, and do not "
     "adopt a low-relevance hit as the governing spec. If `rerank.status` is "
-    "`failed` (governing_doc_found is then null), results are plain lexical: "
-    "expand the query with domain synonyms and retry.")
+    "`failed` (governing_doc_found is then null), results are ranked by words: "
+    "expand the query with domain synonyms and retry. `drafts` lists matching "
+    "unapproved docs: they are not rules, so tell the user one exists instead of "
+    "following it. `archive_matches` above 0 means docs.search_archive has "
+    "history on the topic.")
 
 
 def with_reranked_search(tools: list[Tool], dispatch: dict, reranker: Any

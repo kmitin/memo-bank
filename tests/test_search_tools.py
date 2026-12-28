@@ -173,3 +173,13 @@ def test_archive_count_follows_subproject_but_not_kind(island):
     fed = _fed(island)
     assert mb.fed_search_live(fed, "legacy", subproject="other")["archive_matches"] == 0
     assert mb.fed_search_live(fed, "legacy", kind="spec")["archive_matches"] == 1
+
+
+# ---------- what agents are told ----------
+
+def test_search_description_explains_drafts_and_word_forms():
+    text = next(t.description for t in mb.TOOLS if t.name == "docs.search_live")
+    for phrase in ("drafts", "not rules", "word forms", "synonyms", "archive_matches"):
+        assert phrase in text
+    for phrase in ("drafts", "not rules", "archive_matches"):
+        assert phrase in mb.RERANKED_SEARCH_DESCRIPTION
