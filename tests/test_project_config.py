@@ -1,5 +1,8 @@
 import json
 from pathlib import Path
+
+import pytest
+
 import project_config as pc
 
 
@@ -61,3 +64,15 @@ def test_invalid_parent_chains(tmp_path):
         with pytest.raises(ValueError, match=pairs[0][0]):
             pc.load(_write(tmp_path, {"slices": [
                 {"name": name, "root": name, "parent": parent} for name, parent in pairs]}))
+
+
+def test_stage_index_defaults_to_true_and_can_be_turned_off(tmp_path):
+    assert pc.load(_write(tmp_path, {"slices": []})).stage_index is True
+    assert pc.load(_write(tmp_path, {"slices": [], "stage_index": True})).stage_index is True
+    assert pc.load(_write(tmp_path, {"slices": [], "stage_index": False})).stage_index is False
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, None, []])
+def test_stage_index_rejects_non_booleans(tmp_path, value):
+    with pytest.raises(ValueError, match="stage_index must be true or false"):
+        pc.load(_write(tmp_path, {"slices": [], "stage_index": value}))

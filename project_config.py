@@ -78,6 +78,7 @@ class ProjectConfig:
     # run_eval/build_corpus gold rewiring is deferred. Exposed, not yet wired.
     gold_queries_path: Path | None
     schema_path: Path | None
+    stage_index: bool = True  # False: validate staged docs, stage no index.json
 
 
 def load(registry_path: Path) -> ProjectConfig:
@@ -88,6 +89,9 @@ def load(registry_path: Path) -> ProjectConfig:
     def _resolve(rel: str | None) -> Path | None:
         return (base / rel).resolve() if rel else None
 
+    stage_index = data.get("stage_index", True)
+    if not isinstance(stage_index, bool):
+        raise ValueError(f"stage_index must be true or false, got {stage_index!r}")
     ev = data.get("eval") or {}
     return ProjectConfig(
         registry_path=registry_path,
@@ -97,6 +101,7 @@ def load(registry_path: Path) -> ProjectConfig:
         benchmark_tasks_path=_resolve(ev.get("benchmark_tasks")),
         gold_queries_path=_resolve(ev.get("gold_queries")),
         schema_path=_resolve(data.get("schema")),
+        stage_index=stage_index,
     )
 
 

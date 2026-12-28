@@ -55,6 +55,48 @@ With an external registry, always pass the slice and a path relative to it:
 first, inherited ones after them. `docs.get` and `docs.get_section` take
 `corpus="@island"` for a shared rule.
 
+## Commit rules without a generated index
+
+By default the pre-commit validation also stages a `docs/index.json` for every
+corpus it validates, so two writers who edit different rule files still conflict
+on that one file. A memory repository can turn this off. First install an engine
+that supports the field, wherever the hook runs; an older engine ignores it and
+keeps staging the index. Then add it to the memory repository's registry:
+
+```json
+{"island":"memory","version":1,"rules_root":"server","slices":[],"stage_index":false}
+```
+
+With `false`, a commit that stages Markdown under `docs/` is still validated and
+an invalid staged document still blocks it, but no index is written or staged.
+The value must be `true` or `false`; absent means `true`.
+
+- The hook takes the value from the staged registry, not from an unstaged edit.
+  A registry that the committing repository does not track, such as one in a
+  parent directory, is read from disk.
+- An `index.json` that is already tracked stays as it is and is no longer
+  updated. Remove it in a reviewed commit if it should not remain.
+- `memobank validate <root> --index <path>` still writes an index on request.
+
+## Promote a rule
+
+1. Each writer works in their own branch and worktree and commits through the
+   hook.
+2. The owner reviews each proposal.
+3. Integrate one proposal at a time: fast-forward the first, rebase the next onto
+   it, then validate the result, because the hook sees only what each writer
+   staged:
+
+   ```bash
+   memobank validate <worktree>/server
+   ```
+
+4. If two proposals change the same rule, Git stops with a conflict. Do not
+   resolve it mechanically; the owner reviews the combined text.
+5. Before readers move to the new commit, check its snapshot and run a smoke
+   test from each consumer: resolve a path that the changed rule governs and
+   confirm the answer names the rule and is not `partial`.
+
 ## When the shared checkout is missing
 
 Answers carry `partial: true` and list `@island` in `slice_status` as

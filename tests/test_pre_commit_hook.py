@@ -241,3 +241,175 @@ def test_hook_blocks_unusual_staged_docs(island, filename, remove_registry):
         (island / ".island-slices.json").unlink()
     proc, calls = _run_hook(island, env={"FAKE_VALIDATE_RC": "1"})
     assert proc.returncode == 1, calls
+
+
+def _commit_all(repo: Path, message: str) -> None:
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=t@example.invalid", "-c", "user.name=Test",
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+         "commit", "-qm", message)
+
+
+def _memory_registry(repo: Path, **options) -> Path:
+    from conftest import make_registry
+    return make_registry(repo, [], island="memory", version=1,
+                         rules_root="server", **options)
+
+
+def test_trunk_skips_index_but_validates_staged_docs(island, capsys):
+    from conftest import write_rule
+    import doc_validator
+    reg = _memory_registry(island, stage_index=False)
+    server = island / "server"
+    rule = write_rule(server, "@island", "server-rules")
+    old_index = server / "docs/index.json"
+    old_index.write_text("old\n")
+    (island / "notes.txt").write_text("one\n")
+    _commit_all(island, "M1")
+
+    added = write_rule(server, "@island", "new-rule")
+    (island / "notes.txt").write_text("two\n")
+    _git(island, "add", "server/docs/specs/new-rule.md", "notes.txt")
+    before = _git(island, "ls-files", "--stage")
+
+    assert doc_validator.validate_staged(island, reg) == 0
+    assert _git(island, "ls-files", "--stage") == before
+    assert old_index.read_text() == "old\n"
+    assert [p for p in island.rglob("index.json")] == [old_index]
+
+    valid = added.read_text()
+    added.write_text(valid.replace("status: active", "status: nonsense"))
+    _git(island, "add", "server/docs/specs/new-rule.md")
+    added.write_text(valid)
+    before = _git(island, "ls-files", "--stage")
+    capsys.readouterr()
+
+    assert doc_validator.validate_staged(island, reg) == 1
+    assert "status 'nonsense' not allowed" in capsys.readouterr().err
+    assert _git(island, "ls-files", "--stage") == before
+    assert added.read_text() == valid
+    assert rule.exists()
+
+    explicit = island.parent / "explicit.json"
+    assert doc_validator.main([str(server), "--index", str(explicit)]) == 0
+    assert explicit.exists()
+
+
+@pytest.mark.parametrize("staged,working", [(False, True), (True, False), (False, "no")])
+def test_staged_index_policy_wins(island, staged, working):
+    from conftest import write_rule
+    from doc_validator import validate_staged
+    reg = _memory_registry(island, stage_index=staged)
+    write_rule(island / "server", "@island", "server-rules")
+    _git(island, "add", ".")
+    _memory_registry(island, stage_index=working)
+
+    assert validate_staged(island, reg) == 0
+    tracked = _git(island, "ls-files").splitlines()
+    assert ("server/docs/index.json" in tracked) is staged
+    assert (island / "server/docs/index.json").exists() is staged
+
+
+@pytest.mark.parametrize("options", [{}, {"stage_index": True}])
+def test_default_still_stages_index(island, options):
+    import json
+    from conftest import write_rule
+    from doc_validator import validate_staged
+    reg = _memory_registry(island, **options)
+    write_rule(island / "server", "@island", "server-rules")
+    _git(island, "add", ".")
+
+    assert validate_staged(island, reg) == 0
+    staged = json.loads(_git(island, "show", ":server/docs/index.json"))
+    assert [d["id"] for d in staged["docs"]] == ["server-rules"]
+    assert (island / "server/docs/index.json").exists()
+
+
+def test_two_writers_share_a_memory_repository(tmp_path, monkeypatch):
+    """Real commits through the real hook, running this checkout's engine."""
+    import sys
+    from conftest import write_rule
+    import doc_validator
+
+    shim = tmp_path / "bin/memobank"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ENGINE / "cli.py"}" "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+
+    def git(repo, *args, check=True):
+        return subprocess.run(["git", "-C", str(repo), *args], check=check,
+                              capture_output=True, text=True)
+
+    main = tmp_path / "memory"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "trunk")
+    for key, value in [("user.name", "Test"), ("user.email", "t@example.invalid"),
+                       ("commit.gpgsign", "false"), ("core.hooksPath", str(HOOK.parent))]:
+        git(main, "config", key, value)
+
+    def writer(name):
+        path = tmp_path / name
+        git(main, "worktree", "add", "-q", "-b", name, str(path), "trunk")
+        return path
+
+    def commit(repo, message, check=True):
+        git(repo, "add", "server")
+        return git(repo, "commit", "-qm", message, check=check)
+
+    def head(repo):
+        return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    _memory_registry(main, stage_index=False)
+    write_rule(main / "server", "@island", "base-rule")
+    git(main, "add", ".")
+    git(main, "commit", "-qm", "M1")
+    m1 = head(main)
+
+    first, second = writer("first"), writer("second")
+    write_rule(first / "server", "@island", "first-rule")
+    commit(first, "first")
+    write_rule(second / "server", "@island", "second-rule")
+    commit(second, "second")
+
+    git(main, "merge", "-q", "--ff-only", "first")
+    git(second, "rebase", "-q", "trunk")
+    subprocess.run(["memobank", "validate", str(second / "server")], check=True,
+                   capture_output=True, text=True)
+    registry, issues = doc_validator.build_registry(second / "server")
+    assert issues == []
+    ids = [d["id"] for d in doc_validator.build_index(second / "server", registry)["docs"]]
+    assert ids == ["base-rule", "first-rule", "second-rule"]
+    git(main, "merge", "-q", "--ff-only", "second")
+    assert git(main, "diff", "--name-only", m1, "HEAD").stdout.splitlines() == [
+        "server/docs/specs/first-rule.md", "server/docs/specs/second-rule.md"]
+    assert not list(tmp_path.rglob("index.json"))
+
+    third, fourth = writer("third"), writer("fourth")
+    for repo in (third, fourth):
+        rule = repo / "server/docs/specs/base-rule.md"
+        rule.write_text(rule.read_text().replace("Contract for", f"The {repo.name} contract for"))
+        commit(repo, repo.name)
+    git(main, "merge", "-q", "--ff-only", "third")
+    rebase = git(fourth, "rebase", "trunk", check=False)
+    assert rebase.returncode != 0
+    assert git(fourth, "diff", "--name-only", "--diff-filter=U").stdout.splitlines() == [
+        "server/docs/specs/base-rule.md"]
+    conflicted = (fourth / "server/docs/specs/base-rule.md").read_text()
+    assert "<<<<<<<" in conflicted
+    assert "The third contract" in conflicted and "The fourth contract" in conflicted
+    git(fourth, "rebase", "--abort")
+
+    broken = writer("broken")
+    rule = broken / "server/docs/specs/base-rule.md"
+    valid = rule.read_text()
+    rule.write_text(valid.replace("status: active", "status: nonsense"))
+    git(broken, "add", "server")
+    rule.write_text(valid)
+    before = head(broken)
+    refused = git(broken, "commit", "-qm", "broken", check=False)
+    assert refused.returncode != 0
+    assert "status 'nonsense' not allowed" in refused.stderr
+    assert head(broken) == before
