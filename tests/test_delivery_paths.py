@@ -42,6 +42,41 @@ def test_generated_paths(tmp_path):
               f"mean lookup with reload check {elapsed*1000/120:.1f} ms")
 
 
+def test_generated_paths_edit_context(tmp_path):
+    subprocess.run([sys.executable, ROOT / "eval/context-cost-ab/make_corpus.py",
+                    "--target", tmp_path, "--specs", "120", "--seed", "7"], check=True)
+    expected = json.loads((tmp_path / "manifest.json").read_text())
+    fed = mb.load_federation(mb.parse_registry(tmp_path / ".island-slices.json"))
+    corpus = mb.load_corpus([("umbrella", tmp_path)])
+    first_ids = first_contracts = 0
+    for row in expected:
+        source = (tmp_path / f"docs/specs/{row['spec']}.md").read_text()
+        for compose, ctx in ((mb.fed_compose_context, fed), (mb.tool_compose_context, corpus)):
+            general = compose(ctx, path=row["path"])
+            assert compose(ctx, path=row["path"], purpose="general") == general
+            assert [(s["id"], s["section"]) for s in general["sections"]] == [
+                (row["spec"], "Problem")]
+
+            edit = compose(ctx, path=row["path"], purpose="edit")
+            assert [s["section"] for s in edit["sections"]] == [
+                "Contract", "Restrictions (admissibility)"]
+            first_ids += edit["sections"][0]["id"] == row["spec"]
+            first_contracts += edit["sections"][0]["body"].startswith("## Contract\n")
+
+            # Enough for everything, one token short, Contract alone, one short of that.
+            contract, both = edit["sections"][0]["tokens"], edit["used_tokens"]
+            for budget, count in ((both, 2), (both - 1, 1), (contract, 1), (contract - 1, 0)):
+                answer = compose(ctx, path=row["path"], purpose="edit", budget_tokens=budget)
+                sections = answer.get("sections", [])
+                assert len(sections) == count
+                assert sum(mb._estimate_tokens(s["body"]) for s in sections) <= budget
+                assert all(s["body"] + "\n\n## " in source for s in sections)
+                assert [r["id"] for r in answer["references"]] == [row["spec"]]
+                left_out = answer["omitted_for_budget"] if count else answer["candidates"]
+                assert left_out == ([] if count == 2 else [row["spec"]])
+    assert (first_ids, first_contracts) == (240, 240)  # 120 paths, federated and direct
+
+
 def _stage(registry, paths):
     root = registry.parent
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -89,6 +124,13 @@ async def _exercise(registry, paths, counts):
                 assert explicit == result and result["results"][0]["id"] == "retry-id"
                 bundle = await call("compose_context", path=path, budget_tokens=1)
                 assert bundle["references"] == result["results"]
+                edit = await call("compose_context", path=path, purpose="edit")
+                assert edit["references"] == result["results"]
+                assert [(s["corpus"], s["id"], s["section"]) for s in edit["sections"]] == [
+                    (hit["corpus"], hit["id"], "Contract") for hit in result["results"]]
+                refused = await client.call_tool("docs.compose_context",
+                                                 dict(path=path, purpose="review"))
+                assert refused.isError
 
         work = registry.parent.parent / "work"
         offline = work.with_name("offline")

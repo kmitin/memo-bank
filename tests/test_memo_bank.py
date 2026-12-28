@@ -166,6 +166,119 @@ def test_compose_context_no_candidates_returns_empty_id_list(island):
     assert r["mode"] == "id_list" and r["candidates"] == []
 
 
+# ---------- compose_context(purpose="edit") ----------
+
+NEAR_PROBLEM = "## Problem\nCharges repeat."
+NEAR_CONTRACT = "## Contract\nCharge once per order."
+NEAR_RESTRICTIONS = ("## Restrictions (admissibility)\n- NEVER retry a settled charge.\n"
+                     "- NEVER log the card number, even truncated.")
+STYLE_RULE = "## Rule\nName things plainly."
+FAR_CONTRACT = "## Contract\nEvery amount carries a currency."
+FAR_RESTRICTIONS = "## Restrictions\n- NEVER add amounts in two currencies."
+# (corpus, id, heading, text) in the order an edit bundle must deliver them.
+API_SECTIONS = [("api", "limits", "Contract", NEAR_CONTRACT),
+                ("api", "limits", "Restrictions (admissibility)", NEAR_RESTRICTIONS),
+                ("api", "style", "Rule", STYLE_RULE)]
+SHOP_SECTIONS = [("shop", "limits", "Contract", FAR_CONTRACT),
+                 ("shop", "limits", "Restrictions", FAR_RESTRICTIONS)]
+
+
+@pytest.fixture(params=["direct", "direct dispatch", "federated", "federated dispatch"])
+def edit_context(request, tmp_path):
+    """(compose, sections an edit bundle holds) for each way to reach the tool.
+
+    Restrictions precede Contract in the files, and both corpora use the id
+    `limits`, so neither file order nor a bare id can produce the right answer."""
+    from conftest import make_registry
+    registry = make_registry(tmp_path, [("shop", ".", None), ("api", "api", "shop")])
+    near, far = tmp_path / "api/docs/specs", tmp_path / "docs/specs"
+    _write(near, "limits", kind="spec", applies_to=["src/pay.py"], tags=["t"],
+           body="\n\n".join(["# Limits", NEAR_PROBLEM, NEAR_RESTRICTIONS, NEAR_CONTRACT]))
+    _write(near, "style", kind="spec", applies_to=["src/**"], tags=["t"],
+           body=f"# Style\n\n{STYLE_RULE}\n\n## History\nOld.")
+    _write(far, "limits", kind="spec", applies_to=["src/**"], tags=["t"],
+           body="\n\n".join(["# Money", "## Problem\nMixed.", FAR_RESTRICTIONS, FAR_CONTRACT]))
+    if request.param.startswith("direct"):
+        ctx, tool, dispatch = (mb.load_corpus([("api", tmp_path / "api")]),
+                               mb.tool_compose_context, mb.TOOL_DISPATCH)
+        sections = API_SECTIONS
+    else:
+        ctx, tool, dispatch = (mb.load_federation(mb.parse_registry(registry)),
+                               mb.fed_compose_context, mb.FED_DISPATCH)
+        sections = API_SECTIONS + SHOP_SECTIONS
+
+    def compose(**args):
+        args = {"path": "src/pay.py", "slice": "api", **args}
+        if request.param.endswith("dispatch"):
+            return dispatch["docs.compose_context"](ctx, args)
+        if request.param == "direct":
+            args.pop("slice")
+        return tool(ctx, **args)
+
+    return compose, sections
+
+
+def _delivered(answer):
+    return [(s["corpus"], s["id"], s["section"], s["body"]) for s in answer.get("sections", [])]
+
+
+def test_edit_context_nearest_contract_then_restrictions(edit_context):
+    compose, sections = edit_context
+    answer = compose(purpose="edit")
+    assert answer["mode"] == "assembled"
+    assert _delivered(answer) == sections
+    assert answer["omitted_for_budget"] == []
+    # A question picks sections in general mode; it must not displace the contract.
+    assert _delivered(compose(purpose="edit", question="charges repeat"))[:2] == sections[:2]
+
+
+def test_edit_context_tiny_budget(edit_context):
+    compose, sections = edit_context
+    governing = list(dict.fromkeys((c, i) for c, i, _, _ in sections))
+    costs = [mb._estimate_tokens(text) for *_, text in sections]
+    for budget in range(sum(costs) + 1):
+        answer = compose(purpose="edit", budget_tokens=budget)
+        # The longest run of whole sections that fits, in order: nothing cut, nothing skipped.
+        fits = [n for n in range(len(costs) + 1) if sum(costs[:n]) <= budget][-1]
+        assert _delivered(answer) == sections[:fits]
+        assert [(r["corpus"], r["id"]) for r in answer["references"]] == governing
+        if fits:
+            assert answer["used_tokens"] == sum(costs[:fits])
+            left_out = dict.fromkeys((c, i) for c, i, _, _ in sections[fits:])
+            assert answer["omitted_for_budget"] == [i for _, i in left_out]
+        else:
+            assert answer["mode"] == "id_list"
+            assert answer["candidates"] == [i for _, i in governing]
+            assert "sections" not in answer
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_edit_context_keeps_a_restriction_with_a_fenced_heading_whole(tmp_path, fence):
+    restrictions = (f"## Restrictions\n- NEVER run this:\n{fence}sh\n## wipe everything\n"
+                    f"```inline```\nmake wipe\n{fence}\n- NEVER skip the backup.")
+    _write(tmp_path / "docs/specs", "ops", kind="spec", applies_to=["src/**"], tags=["t"],
+           body=f"{restrictions}\n\n{NEAR_CONTRACT}\n\n## History\nOld.")
+    answer = mb.tool_compose_context(_corpus(tmp_path), path="src/a.py", purpose="edit")
+    assert [s["body"] for s in answer["sections"]] == [NEAR_CONTRACT, restrictions]
+
+
+def test_edit_context_leaves_general_mode_alone(edit_context):
+    compose, sections = edit_context
+    default = compose()
+    assert compose(purpose="general") == default
+    assert _delivered(default)[:2] == [("api", "limits", "Problem", NEAR_PROBLEM),
+                                       ("api", "style", "Rule", STYLE_RULE)]
+    assert len(default["sections"]) == len({(c, i) for c, i, _, _ in sections})
+    assert ("references" in default) == (len(sections) > len(API_SECTIONS))
+
+
+@pytest.mark.parametrize("purpose", ["Edit", "review", "", None])
+def test_edit_context_refuses_unknown_purpose(edit_context, purpose):
+    compose, _ = edit_context
+    assert compose(purpose=purpose) == {
+        "error": f"unknown purpose {purpose!r}: use 'general' or 'edit'"}
+
+
 # ---------- federation mechanics ----------
 
 def test_fed_partial_status_when_slice_unreachable(island, tmp_path):

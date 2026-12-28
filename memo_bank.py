@@ -391,17 +391,28 @@ def _load_body(d: CorpusDoc) -> str:
     return d.body
 
 
-def _split_sections(body: str) -> list[tuple[str, str]]:
+# A Markdown code fence; a backtick fence has no other backtick on its line.
+_FENCE_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+
+
+def _split_sections(body: str, skip_fences: bool = False) -> list[tuple[str, str]]:
     """Split a markdown body into (heading, section_text) by H2 ('## ').
 
     Content before the first H2 is returned under heading '' (preamble).
     The H1 title line is treated as preamble. Section_text includes the
     heading line, so a returned section is a self-contained block.
+    With skip_fences, a '## ' line inside a code fence does not split.
     """
+    fence = ""
     lines = body.splitlines(keepends=True)
     sections: list[tuple[str, list[str]]] = [("", [])]
     for ln in lines:
-        if ln.startswith("## "):
+        if skip_fences and (mark := _FENCE_RE.match(ln)):
+            if not fence:
+                fence = mark[1]
+            elif mark[1].startswith(fence) and not ln.strip().strip(fence[0]):
+                fence = ""
+        if ln.startswith("## ") and not fence:
             sections.append((ln[3:].strip(), [ln]))
         else:
             sections[-1][1].append(ln)
@@ -530,9 +541,19 @@ def _compose_candidates(corpus: Corpus, question: str | None, path: str | None,
     return out
 
 
+COMPOSE_PURPOSES = ("general", "edit")
+# The H2 headings an edit bundle leads with, in delivery order.
+EDIT_HEADINGS = (("contract",), ("restrictions", "restrictions (admissibility)"))
+
+
+def _unknown_purpose(purpose: Any) -> dict[str, Any]:
+    return {"error": f"unknown purpose {purpose!r}: use 'general' or 'edit'"}
+
+
 def tool_compose_context(corpus: Corpus, question: str | None = None,
                          path: str | None = None, tags: list[str] | None = None,
-                         budget_tokens: int = 8000) -> dict[str, Any]:
+                         budget_tokens: int = 8000,
+                         purpose: str = "general") -> dict[str, Any]:
     """docs.compose_context — the capstone (rung 4).
 
     Assemble a question-scoped context bundle under a token budget: one chosen
@@ -540,12 +561,20 @@ def tool_compose_context(corpus: Corpus, question: str | None = None,
     substantive section), added in precedence order until the budget is hit,
     plus first-degree `related:` POINTERS. If not even the top candidate's
     chosen section fits, degrade to a precedence-ranked ID list — NEVER a
-    mid-section truncation, NEVER a whole-corpus dump."""
+    mid-section truncation, NEVER a whole-corpus dump.
+
+    With purpose="edit" each doc contributes its whole Contract, then its whole
+    Restrictions, and `references` lists every doc governing `path`."""
+    if purpose not in COMPOSE_PURPOSES:
+        return _unknown_purpose(purpose)
     candidates = _compose_candidates(corpus, question, path, tags)
-    return _assemble(candidates, question, path, tags, budget_tokens)
+    answer = _assemble(candidates, question, path, tags, budget_tokens, purpose)
+    if purpose == "edit" and path:
+        answer["references"] = tool_resolve_path(corpus, path)
+    return answer
 
 
-def _assemble(candidates, question, path, tags, budget_tokens):
+def _assemble(candidates, question, path, tags, budget_tokens, purpose="general"):
     if not candidates:
         return {"mode": "id_list", "query": {"question": question, "path": path,
                 "tags": tags}, "budget_tokens": budget_tokens,
@@ -553,13 +582,19 @@ def _assemble(candidates, question, path, tags, budget_tokens):
 
     qterms = set(_tokenize(question)) if question else set()
 
-    def choose_section(d: CorpusDoc) -> tuple[str, str]:
+    def choose_sections(d: CorpusDoc) -> list[tuple[str, str]]:
         body = _load_body(d) or ""
         secs = _split_sections(body)
+        if purpose == "edit":
+            whole = _split_sections(body, skip_fences=True)
+            rules = [(h, t) for headings in EDIT_HEADINGS
+                     for h, t in whole if h.lower() in headings]
+            if rules:
+                return rules
         named = [(h, t) for h, t in secs if h] or secs
         if qterms:
-            return max(named, key=lambda ht: len(qterms & set(_tokenize(ht[1]))))
-        return named[0]
+            return [max(named, key=lambda ht: len(qterms & set(_tokenize(ht[1]))))]
+        return [named[0]]
 
     assembled: list[dict[str, Any]] = []
     related: list[dict[str, str]] = []
@@ -570,17 +605,19 @@ def _assemble(candidates, question, path, tags, budget_tokens):
         if overflow:
             omitted.append(d.id)
             continue
-        heading, text = choose_section(d)
-        cost = _estimate_tokens(text)
-        if used + cost > budget_tokens:
-            overflow = True
-            omitted.append(d.id)
-            continue
-        used += cost
-        assembled.append({"id": d.id, "corpus": d.corpus_name, "title": d.title,
-                          "section": heading, "body": text, "tokens": cost,
-                          "expired": is_expired(d, date.today())})
-        for ref in d.related:
+        delivered = False
+        for heading, text in choose_sections(d):
+            cost = _estimate_tokens(text)
+            if used + cost > budget_tokens:
+                overflow = True
+                omitted.append(d.id)
+                break
+            used += cost
+            delivered = True
+            assembled.append({"id": d.id, "corpus": d.corpus_name, "title": d.title,
+                              "section": heading, "body": text, "tokens": cost,
+                              "expired": is_expired(d, date.today())})
+        for ref in d.related if delivered else []:
             if ref not in {r["ref"] for r in related}:
                 related.append({"ref": ref})
 
@@ -866,8 +903,11 @@ def fed_search_archive(fed: Federation, query: str, feature: str | None = None,
 
 def fed_compose_context(fed: Federation, question: str | None = None,
                         path: str | None = None, tags: list[str] | None = None,
-                        budget_tokens: int = 8000, slice: str | None = None) -> dict:
+                        budget_tokens: int = 8000, slice: str | None = None,
+                        purpose: str = "general") -> dict:
     """Use the same branch and order as resolve_path, preserving source identity."""
+    if purpose not in COMPOSE_PURPOSES:
+        return _unknown_purpose(purpose)
     candidates = {}
     if path or slice is not None:
         scoped = fed_resolve_path(fed, path or ".", slice)
@@ -893,7 +933,8 @@ def fed_compose_context(fed: Federation, question: str | None = None,
         scope = set(names)
         for m in fed.index().search(question, lambda d: is_governing(d) and d.corpus_name in scope):
             candidates.setdefault((m.doc.corpus_name, m.doc.id), m.doc)
-    return {**_assemble(list(candidates.values()), question, path, tags, budget_tokens),
+    return {**_assemble(list(candidates.values()), question, path, tags, budget_tokens,
+                        purpose),
             **scoped}
 
 
@@ -1070,7 +1111,12 @@ TOOLS: list[Tool] = [
                     "— never a mid-section truncation, never a whole-corpus dump. "
                     "Candidate matching is LEXICAL: phrase `question` with the "
                     "domain's actual terms (expand synonyms — auth/HMAC/OIDC, "
-                    "not just 'authentication') so the right doc is gathered.",
+                    "not just 'authentication') so the right doc is gathered. "
+                    "Before editing a file pass its `path` with purpose='edit': "
+                    "each doc then gives its whole Contract and Restrictions, "
+                    "nearest doc first. `references` lists every doc governing "
+                    "the path; an id in `omitted_for_budget` has sections that "
+                    "did not fit, so read that doc before editing.",
         inputSchema={
             "type": "object",
             "properties": {"slice": {"type": "string"},
@@ -1078,6 +1124,8 @@ TOOLS: list[Tool] = [
                 "path": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "budget_tokens": {"type": "integer", "default": 8000},
+                "purpose": {"type": "string", "enum": list(COMPOSE_PURPOSES),
+                            "default": "general"},
             },
         },
     ),
