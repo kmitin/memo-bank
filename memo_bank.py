@@ -37,6 +37,7 @@ import yaml
 
 import spec_sources
 from project_config import SliceRef, lineage, owner, parse_registry
+from search_index import Match, SearchIndex
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
@@ -114,6 +115,7 @@ class Corpus:
 
     signatures: dict[str, str] = field(default_factory=dict)
     strict_ids: bool = True
+    _index: SearchIndex | None = field(default=None, repr=False, compare=False)
 
     def reload_if_stale(self) -> list[str]:
         changed = [name for name, root in self.corpora.items()
@@ -121,7 +123,14 @@ class Corpus:
         if changed:
             fresh = load_corpus(list(self.corpora.items()), self.strict_ids)
             self.by_id, self.terms, self.signatures = fresh.by_id, fresh.terms, fresh.signatures
+            self._index = None
         return changed
+
+    def index(self) -> SearchIndex:
+        """Search over every loaded doc, built when first needed after a change."""
+        if self._index is None:
+            self._index = SearchIndex(self.docs())
+        return self._index
 
     def docs(self) -> list[CorpusDoc]:
         return list(self.by_id.values())
@@ -370,7 +379,8 @@ def tool_resolve_path(corpus: Corpus, path: str) -> list[dict[str, Any]]:
 #   search_live   find by content, hot corpus      (rung 3, archive excluded)
 #   search_archive find by content, cold corpus    (rung 3, archive only)
 #   compose_context budget-bounded assembly         (rung 4, the capstone)
-# All model-independent: lexical scoring + a char/4 token estimate, no embeddings.
+# All model-independent: full-text ranking (search_index.py) + a char/4 token
+# estimate, no embeddings.
 # ---------------------------------------------------------------------------
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -406,31 +416,6 @@ def _tokenize(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
 
 
-def _lexical_score(query_terms: set[str], d: CorpusDoc, body: str) -> tuple[float, str]:
-    """Weighted term-overlap score (title*3 + tags*2 + body*1), plus a snippet.
-
-    Model-independent. Returns (score, first-matching-line snippet).
-    """
-    if not query_terms:
-        return (0.0, "")
-    title_toks = set(_tokenize(d.title))
-    tag_toks = set(_tokenize(" ".join(d.tags)))
-    body_toks = _tokenize(body)
-    body_set = set(body_toks)
-    score = (
-        3.0 * len(query_terms & title_toks)
-        + 2.0 * len(query_terms & tag_toks)
-        + 1.0 * len(query_terms & body_set)
-    )
-    snippet = ""
-    for line in body.splitlines():
-        lt = set(_tokenize(line))
-        if query_terms & lt:
-            snippet = line.strip()[:200]
-            break
-    return (score, snippet)
-
-
 def tool_get_section(corpus: Corpus, id: str, section: str) -> dict[str, Any]:
     """docs.get_section — one H2 section of one doc (rung 1).
 
@@ -461,62 +446,36 @@ def tool_get_section(corpus: Corpus, id: str, section: str) -> dict[str, Any]:
     }
 
 
-def _scored_docs(corpus: Corpus, query: str, *, archive_only: bool,
-                 subproject: str | None = None, kind: str | None = None
-                 ) -> list[tuple[float, CorpusDoc, str, str]]:
-    """(lexical score, doc, body, snippet) for every doc in scope, zero scores
-    included. The one scoring loop behind plain and re-ranked search."""
-    qterms = set(_tokenize(query))
-    rows: list[tuple[float, CorpusDoc, str, str]] = []
-    for d in corpus.docs():
-        if (d.kind != DOC_KIND_ARCHIVE if archive_only else not is_governing(d)):
-            continue
-        if subproject is not None and d.subproject != subproject:
-            continue
-        if kind is not None and d.kind != kind:
-            continue
-        body = _load_body(d) or ""
-        score, snippet = _lexical_score(qterms, d, body)
-        rows.append((score, d, body, snippet))
-    return rows
+def _summary(m: Match) -> dict[str, Any]:
+    """A search result: a POINTER with its score and matching lines, never the
+    body, so search itself stays incremental."""
+    return {**m.doc.to_summary(), "score": m.score, "snippet": m.excerpt}
 
 
-def _rank_key(row: tuple[float, CorpusDoc, str, str]) -> tuple:
-    return (-row[0], row[1].subproject, row[1].id)
+def _live(subproject: str | None, kind: str | None):
+    """Which docs docs.search_live may return."""
+    return lambda d: (is_governing(d) and subproject in (None, d.subproject)
+                      and kind in (None, d.kind))
 
 
-def _hit(row: tuple[float, CorpusDoc, str, str]) -> dict[str, Any]:
-    score, d, _body, snippet = row
-    return {**d.to_summary(), "score": score, "snippet": snippet}
-
-
-def _search(corpus: Corpus, query: str, *, archive_only: bool,
-            subproject: str | None = None, kind: str | None = None,
-            feature: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-    """Shared lexical search. Returns ranked POINTERS (summaries + score +
-    snippet) — never full bodies, so search itself stays incremental."""
-    rows = [r for r in _scored_docs(corpus, query, archive_only=archive_only,
-                                    subproject=subproject, kind=kind) if r[0] > 0]
-    rows.sort(key=_rank_key)
-    return [_hit(r) for r in rows[:limit]]
+def _archived(subproject: str | None, feature: str | None):
+    """Which docs docs.search_archive may return."""
+    wanted = (feature or "").lower()
+    return lambda d: (d.kind == DOC_KIND_ARCHIVE and subproject in (None, d.subproject)
+                      and wanted in f"{d.id} {d.title}".lower())
 
 
 def tool_search_live(corpus: Corpus, query: str, subproject: str | None = None,
                      kind: str | None = None) -> list[dict[str, Any]]:
     """docs.search_live — content search over HOT docs (specs + state).
     Archive is excluded by construction (distinct tool: search_archive)."""
-    return _search(corpus, query, archive_only=False,
-                   subproject=subproject, kind=kind)
+    return [_summary(m) for m in corpus.index().search(query, _live(subproject, kind))]
 
 
 def tool_search_archive(corpus: Corpus, query: str, feature: str | None = None,
                         subproject: str | None = None) -> list[dict[str, Any]]:
     """docs.search_archive — content search over COLD archive only."""
-    out = _search(corpus, query, archive_only=True, subproject=subproject)
-    if feature:
-        f = feature.lower()
-        out = [r for r in out if f in (r.get("id", "") + " " + r.get("title", "")).lower()]
-    return out
+    return [_summary(m) for m in corpus.index().search(query, _archived(subproject, feature))]
 
 
 def _compose_candidates(corpus: Corpus, question: str | None, path: str | None,
@@ -574,8 +533,7 @@ def _assemble(candidates, question, path, tags, budget_tokens):
         secs = _split_sections(body)
         named = [(h, t) for h, t in secs if h] or secs
         if qterms:
-            best = max(named, key=lambda ht: _lexical_score(qterms, d, ht[1])[0])
-            return best
+            return max(named, key=lambda ht: len(qterms & set(_tokenize(ht[1]))))
         return named[0]
 
     assembled: list[dict[str, Any]] = []
@@ -671,6 +629,7 @@ class Federation:
     unreachable: list[str] = field(default_factory=list)       # names that failed
     refs: list["SliceRef"] = field(default_factory=list)       # for reload
     signatures: dict[str, str] = field(default_factory=dict)   # name -> sig
+    _index: SearchIndex | None = field(default=None, repr=False, compare=False)
 
     def reload_if_stale(self) -> list[str]:
         """Quarantine failed sources and retry them even if old bytes return."""
@@ -694,7 +653,16 @@ class Federation:
                     changed.append(ref.name)
                 self.slices.pop(ref.name, None)
                 self.signatures.pop(ref.name, None)
+        if changed:
+            self._index = None
         return changed
+
+    def index(self) -> SearchIndex:
+        """One search over every loaded doc of every source, so scores from
+        different sources can be compared. Built when first needed after a change."""
+        if self._index is None:
+            self._index = SearchIndex([d for c in self.slices.values() for d in c.docs()])
+        return self._index
 
 
 def _load_slice(ref: SliceRef) -> Corpus:
@@ -816,13 +784,9 @@ def fed_resolve_path(fed: Federation, path: str, slice: str | None = None) -> di
 
 def fed_search_live(fed: Federation, query: str, subproject: str | None = None,
                     kind: str | None = None) -> dict[str, Any]:
-    """Federated docs.search_live — merge ranked hits across slices, re-rank
-    globally by score."""
-    hits: list[dict[str, Any]] = []
-    for corpus in fed.slices.values():
-        hits.extend(tool_search_live(corpus, query, subproject, kind))
-    hits.sort(key=lambda h: (-h["score"], h["subproject"], h["id"]))
-    return _envelope(fed, hits)
+    """Federated docs.search_live — one ranking over all slices."""
+    return _envelope(fed, [_summary(m) for m in
+                           fed.index().search(query, _live(subproject, kind))])
 
 
 def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
@@ -830,24 +794,33 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
                          ) -> dict[str, Any]:
     """docs.search_live with semantic re-ranking (`memobank serve --rerank`).
 
-    The lexical top `reranker.shortlist` docs are re-sorted by relevance. When
-    fewer docs match lexically, the shortlist is padded with the rest of the hot
-    corpus, so a doc that shares no words with the query can still win — that is
-    the vocabulary-mismatch case re-ranking exists for. If re-ranking fails, the
-    plain lexical results come back, with `rerank.status: failed`."""
+    The best `reranker.shortlist` text matches are re-sorted by relevance. When
+    fewer docs match, the shortlist is padded with the rest of the hot corpus, so
+    a doc that shares no words with the query can still win — that is the
+    vocabulary-mismatch case re-ranking exists for. A doc whose exact id was asked
+    for stays first. If re-ranking fails, the plain text results come back, with
+    `rerank.status: failed`."""
     import rerank  # local: the offline server never loads the network module
     shared = {r.name for r in ctx.refs if r.shared} if isinstance(ctx, Federation) else set()
-    corpora = ([c for name, c in ctx.slices.items() if name not in shared]
-               if isinstance(ctx, Federation) else [ctx])
-    rows = [r for c in corpora
-            for r in _scored_docs(c, query, archive_only=False,
-                                  subproject=subproject, kind=kind)]
-    rows.sort(key=_rank_key)
-    candidates = [(_hit(r), rerank.doc_card(r[1].title, r[1].tags, r[2]))
-                  for r in rows[:reranker.shortlist]]
-    hits, meta = reranker.rerank(query, candidates)
-    if meta["status"] != "ok":  # lexical fallback: drop the zero-score padding
+    live = _live(subproject, kind)
+
+    def keep(d: CorpusDoc) -> bool:  # shared rules never leave this machine
+        return live(d) and d.corpus_name not in shared
+
+    matches = ctx.index().search(query, keep, limit=reranker.shortlist)
+    if len(matches) < reranker.shortlist:
+        corpora = ctx.slices.values() if isinstance(ctx, Federation) else [ctx]
+        found = {id(m.doc) for m in matches}
+        rest = [d for c in corpora for d in c.docs() if keep(d) and id(d) not in found]
+        rest.sort(key=lambda d: (d.subproject, d.id))
+        matches += [Match(d, 0.0, "") for d in rest[:reranker.shortlist - len(matches)]]
+    candidates = [(_summary(m), rerank.doc_card(m.doc.title, m.doc.tags, m.doc.body))
+                  for m in matches]
+    hits, meta = reranker.rerank(query, candidates, limit=len(candidates))
+    if meta["status"] != "ok":  # text-search fallback: drop the zero-score padding
         hits = [h for h in hits if h["score"] > 0]
+    wanted = query.strip().lower()
+    hits = sorted(hits, key=lambda h: h["id"].lower() != wanted)[:10]
     if isinstance(ctx, Federation):
         if shared:
             meta["excluded_sources"] = sorted(shared)
@@ -859,12 +832,9 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
 
 def fed_search_archive(fed: Federation, query: str, feature: str | None = None,
                        subproject: str | None = None) -> dict[str, Any]:
-    """Federated docs.search_archive — cold search merged across slices."""
-    hits: list[dict[str, Any]] = []
-    for corpus in fed.slices.values():
-        hits.extend(tool_search_archive(corpus, query, feature, subproject))
-    hits.sort(key=lambda h: (-h["score"], h["subproject"], h["id"]))
-    return _envelope(fed, hits)
+    """Federated docs.search_archive — one ranking of the archive over all slices."""
+    return _envelope(fed, [_summary(m) for m in
+                           fed.index().search(query, _archived(subproject, feature))])
 
 
 def fed_compose_context(fed: Federation, question: str | None = None,
@@ -893,10 +863,9 @@ def fed_compose_context(fed: Federation, question: str | None = None,
             for d in _compose_candidates(c, None, None, tags):
                 candidates.setdefault((d.corpus_name, d.id), d)
     if question:
-        ranked = [row for c in sources
-                  for row in _scored_docs(c, question, archive_only=False) if row[0] > 0]
-        for _, d, _, _ in sorted(ranked, key=_rank_key)[:10]:
-            candidates.setdefault((d.corpus_name, d.id), d)
+        scope = set(names)
+        for m in fed.index().search(question, lambda d: is_governing(d) and d.corpus_name in scope):
+            candidates.setdefault((m.doc.corpus_name, m.doc.id), m.doc)
     return {**_assemble(list(candidates.values()), question, path, tags, budget_tokens),
             **scoped}
 

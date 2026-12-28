@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memo_bank as mb  # noqa: E402
 import rerank  # noqa: E402
+from conftest import write_rule  # noqa: E402
 from test_memo_bank import _build_island  # noqa: E402
 
 KEY = "ts-secret-key-do-not-leak"
@@ -271,3 +272,18 @@ def test_only_active_governs(commerce_path):
     mb.search_live_reranked(_fed(commerce_path.parent), rerank.Reranker(rec), "widget")
     assert {card["title"] for card in rec.cards} == {
         "payment-attempt", "validate-request", "refund-reason", "retry-id"}
+
+
+def test_exact_id_stays_first_when_reranked(island):
+    rec = Recorder({"Broad Src": 0.95, "Widget Rules": 0.4})
+    out = mb.search_live_reranked(_fed(island), rerank.Reranker(score_fn=rec), "widget-rules")
+    assert out["results"][0]["id"] == "widget-rules"
+
+
+def test_exact_id_stays_first_even_when_scored_lowest_of_many(tmp_path):
+    for i in range(14):
+        write_rule(tmp_path, "main", f"rule{i:02}")
+    fed = mb.load_federation([mb.SliceRef("main", tmp_path)])
+    rec = Recorder({f"rule{i:02}": 0.5 for i in range(1, 14)})
+    out = mb.search_live_reranked(fed, rerank.Reranker(score_fn=rec), "rule00")
+    assert out["results"][0]["id"] == "rule00" and len(out["results"]) == 10
