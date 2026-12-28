@@ -68,14 +68,14 @@ $ memobank serve … →  docs.resolve_path("src/services/api.ts")
 ```
 
 Two reads, and the rule that would have bitten you is in hand. Ask about a *topic*
-instead, and expansion is what makes lexical search land:
+instead, with the words the docs plausibly use:
 
 ```
-docs.search_live("crawling reviews")                      →  top hit, score  3.0
-docs.search_live("refresh fetch ingest cache stale quota") →  top hit, score 32.0
+docs.search_live("review crawling refresh fetch ingest cache stale quota")
+  → results:          ranked pointers, each with the lines that matched
+    drafts:           unapproved docs on the topic, marked "not a rule"
+    archive_matches:  how many archive docs match as well; docs.search_archive has them
 ```
-
-Same corpus, same intent — the second query uses the words the docs actually use.
 
 Then the loops keep it honest:
 
@@ -129,11 +129,16 @@ refactors.
 `docs.compose_context`
 
 They form an **incremental-load ladder**: pointers → one section → one doc →
-ranked search → a budget-bounded bundle. Retrieval is lexical (bag-of-words, no
-embeddings, no vendor lock) — so expand a topic query with domain synonyms
-before searching; `docs.search_live`'s own description says so. Expansion raises the
-top hit's *relevance score* markedly (3.0 -> 32.0 on one measured query); that is a
-ranking improvement, not a token saving.
+ranked search → a budget-bounded bundle.
+
+Search ranks by words with SQLite's built-in full-text engine (FTS5, BM25), in
+memory: no embeddings, no vendor lock, no index file. Rare words count more than
+common ones, a doc's exact id comes first, and each result shows up to three
+matching lines. English word forms match (`deploy` finds `deployed`); other
+languages match on the exact word. Synonyms and abbreviations do not match (`auth`
+misses `authentication`), so expand a topic query with domain synonyms before
+searching; `docs.search_live`'s own description says so. Scores can be compared
+within one answer, not between searches.
 
 `docs.resolve_term` reads project vocabulary through **spec-source adapters**
 (below); with no source present it reports `absent` rather than failing. The
@@ -194,7 +199,7 @@ export TYPESAFE_API_KEY=...          # from your environment or secret store
 memobank serve --federation .island-slices.json --rerank jev
 ```
 
-`docs.search_live` then re-sorts the lexical top 20 by relevance (on a smaller
+`docs.search_live` then re-sorts the top 20 text matches by relevance (on a smaller
 corpus the shortlist is padded with the remaining docs, so a doc sharing no words
 with the query can still win). Each hit gains a `relevance` score from 0 to 1,
 and the response gains a verdict:
@@ -214,9 +219,9 @@ about 0.8 s and roughly $0.0008.
 
 **What leaves the machine:** the search query, plus the title, tags and first
 4,000 characters of each shortlisted **hot** doc, sent to `api.typesafe.ai`.
-Archive entries are never sent. The mode is off by default, and without the flag
+Archive entries and drafts are never sent. The mode is off by default, and without the flag
 nothing is sent anywhere. **Failure is safe:** if the API errors, times out or
-the key is wrong, search returns the plain lexical results with
+the key is wrong, search returns the plain text-search results with
 `rerank.status: failed` and the reason. Flags: `--rerank-shortlist N`
 (calls per search), `--rerank-threshold P` (the verdict's cut-off, default 0.5),
 `--rerank-model`.

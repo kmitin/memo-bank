@@ -45,16 +45,21 @@ Two ways to reach it:
    documentation. With `uncovered`, report the gap without inventing rules.
 
 ### A concept or question → expand first, then `docs_search_live`
-Scoring is **lexical bag-of-words**: order and duplicates don't matter, and there
-is **no substring match** (`auth` does NOT match `authentication`). So the query
-must contain the corpus's actual words.
+Search ranks **by words**: order and duplicates don't matter, and rare words count
+more. English word forms match (`deploy` finds `deployed`); synonyms and
+abbreviations do not (`auth` does NOT match `authentication`). So the query should
+contain the corpus's actual words.
 1. **Expand with domain synonyms before searching.** Add the concrete terms the
    docs plausibly use — e.g. for "login" → `authentication auth login session token
    signature`; for "crawling reviews" → `refresh fetch ingest cache stale quota`.
-   This is the single biggest lever on hit quality (it has moved a top hit from a
-   score of 3 to 32 in practice).
-2. `docs_search_live(<expanded query>)` → ranked pointers; then `docs_get` the top hits.
+2. `docs_search_live(<expanded query>)` → up to ten ranked pointers. Pick by title
+   and `snippet` (up to three matching lines with their section names), then
+   `docs_get` the best one. Compare scores within one answer only.
 3. Unsure of the vocabulary? `docs_list` first and reuse its tags.
+4. Read what the answer says beside `results`:
+   - `drafts` → unapproved docs on the topic. They are **not rules**: tell the user
+     one exists instead of following it.
+   - `archive_matches` above 0 → `docs_search_archive` has history on the topic.
 
 **If the response has a `rerank` block**, the server runs semantic re-ranking
 (`serve --rerank jev`): plain-language queries work without expansion, and hits
@@ -63,7 +68,7 @@ carry `relevance` (0–1). Read `rerank.governing_doc_found`:
 - `false` → **no hot doc covers this topic**. Report it as undocumented; don't
   adopt a low-relevance hit as the governing spec.
 - `null` with `status: failed` → re-ranking was unavailable and the results are
-  lexical, so fall back to steps 1–3.
+  ranked by words only, so fall back to steps 1–3.
 
 ### Need a bounded bundle → `docs_compose_context`
 `docs_compose_context(question=… | path=… | tags=[…], budget_tokens=N)` assembles a
@@ -80,7 +85,8 @@ corpus is too much.
 
 - **Read-only.** The memo-bank never writes docs; authoring a spec is a separate,
   deliberate act (use the project's `docs/_templates/spec-template.md`).
-- **Don't fabricate coverage.** A miss means undocumented — report the gap.
+- **Don't fabricate coverage.** A miss means no approved doc — report the gap, and
+  any matching draft.
 - **Trust precedence.** `resolve_path` already ranks by specificity; read the top
   hit before broadening to search.
 - **Specs are implementation-independent.** If you author or update one, keep the
