@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,27 @@ def test_matches_text_in_any_alphabet():
 def test_matches_accents_typed_in_decomposed_form():
     ix = SearchIndex([D("fr", "Les cafés ouverts")])
     assert ids(ix, unicodedata.normalize("NFD", "cafés")) == ["fr"]
+
+
+@pytest.mark.parametrize("word", ["новый", "tiếng", "한국어", "Ἀθῆναι"])
+@pytest.mark.parametrize("field", ["body", "title", "tags"])
+def test_matches_documents_saved_in_decomposed_form(field, word):
+    saved = unicodedata.normalize("NFD", word)
+    doc = D("a", saved if field == "body" else "Other text.",
+            title=saved if field == "title" else "", tags=[saved] if field == "tags" else [])
+    assert ids(SearchIndex([doc]), word) == ["a"]
+
+
+def test_identifier_matches_the_same_words_in_prose():
+    ix = SearchIndex([D("pay", "A payment attempt has a timeout.")])
+    assert ids(ix, "PAYMENT_ATTEMPT_TIMEOUT") == ["pay"]
+
+
+def test_document_with_the_identifier_itself_comes_first():
+    docs = [D("a-prose", "A payment attempt has a timeout."),
+            D("b-exact", "Set PAYMENT_ATTEMPT_TIMEOUT here."),
+            D("c-other", "A payment is final.")]
+    assert ids(SearchIndex(docs), "PAYMENT_ATTEMPT_TIMEOUT")[0] == "b-exact"
 
 
 @pytest.mark.parametrize("field", ["id", "title", "tags"])
@@ -135,6 +157,14 @@ def test_long_line_is_cut_around_the_match(prefix):
     assert "needle" in m.excerpt and len(m.excerpt) <= 200
 
 
+def test_long_line_is_cut_around_the_rarest_word():
+    body = "The import runs every hour. " + "It keeps the state of the job. " * 12 + "The quota resets at two."
+    docs = [D("a", body)] + [D(f"d{i}", "The import job.") for i in range(5)]
+    m = next(m for m in SearchIndex(docs).search("when does the quota reset", ALL) if m.doc.id == "a")
+    assert "quota resets at two" in m.excerpt
+    assert len(m.excerpt) <= 200
+
+
 def test_matching_heading_is_shown_once():
     [m] = SearchIndex([D("a", "## Overlap\nOther text.")]).search("overlap", ALL)
     assert m.excerpt == "Overlap"
@@ -169,3 +199,14 @@ def test_count_with_and_without_a_lowest_score():
     assert ix.count("sync quota", ALL, at_least=best) == 1
     assert ix.count("sync quota", lambda d: d.id != "a", at_least=best) == 0
     assert ix.count("?!", ALL) == 0
+
+
+def test_python_without_sqlite_loses_only_search():
+    code = ("import sys; sys.modules['sqlite3'] = None\n"
+            "import memo_bank, search_index\n"
+            "try: search_index.SearchIndex([])\n"
+            "except search_index.SearchUnavailable as e: print(e)\n")
+    root = Path(__file__).resolve().parents[1]
+    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "SQLite" in done.stdout

@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import math
 import re
-import sqlite3
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
+
+try:
+    import sqlite3
+except ImportError:          # a Python built without SQLite: only search is lost
+    sqlite3 = None
 
 _TOKENIZER = "tokenize = 'porter unicode61 remove_diacritics 2'"
 _WEIGHTS = "1.0, 3.0, 2.0, 1.0"      # id, title, tags, body
@@ -36,10 +40,15 @@ class Match:
     excerpt: str        # "" when only the id, title or tags match
 
 
+def _nfc(text: str) -> str:
+    """One spelling per letter: FTS5 folds Latin accents, but not й or 한."""
+    return unicodedata.normalize("NFC", text)
+
+
 def _words(query: str) -> list[str]:
-    """The query's distinct words in order. FTS5 syntax does not survive this."""
-    text = unicodedata.normalize("NFC", query).lower()
-    return list(dict.fromkeys(re.findall(r"\w+", text)))
+    """The query's distinct words in order. FTS5 syntax does not survive this.
+    An underscore separates words, as it does in the index."""
+    return list(dict.fromkeys(re.findall(r"[^\W_]+", _nfc(query).lower())))
 
 
 def _any_of(words: Iterable[str]) -> str:
@@ -54,6 +63,8 @@ class SearchIndex:
         self._lines: list[range] = []        # rowids in `l` of each document's lines
         self._sections: list[str] = []       # section of each line, by rowid
         self._lock = threading.Lock()
+        if sqlite3 is None:
+            raise SearchUnavailable("search needs SQLite with FTS5, and this Python has no SQLite")
         self._db = sqlite3.connect(":memory:", check_same_thread=False)
         try:
             self._db.execute(f"CREATE VIRTUAL TABLE d USING fts5(id, title, tags, body, {_TOKENIZER})")
@@ -66,10 +77,11 @@ class SearchIndex:
             self._add(number, doc)
 
     def _add(self, number: int, doc: Any) -> None:
+        body = _nfc(doc.body)
         self._db.execute("INSERT INTO d(rowid, id, title, tags, body) VALUES (?, ?, ?, ?, ?)",
-                         (number, doc.id, doc.title, " ".join(doc.tags), doc.body))
+                         (number, _nfc(doc.id), _nfc(doc.title), _nfc(" ".join(doc.tags)), body))
         first, section, lines = len(self._sections), "", []
-        for line in doc.body.splitlines():
+        for line in body.splitlines():
             if line.startswith("## "):
                 section = line[3:].strip()
             if line.strip():
@@ -132,15 +144,15 @@ class SearchIndex:
             fresh = matched[best] & left
             if not fresh:
                 break
-            picked.append(self._show(best, fresh))
+            picked.append(self._show(best, max(sorted(fresh), key=weights.__getitem__)))
             left -= fresh
         return " … ".join(picked)
 
-    def _show(self, row: int, words: set[str]) -> str:
-        """One line with its section name, cut around the first match when too long."""
+    def _show(self, row: int, word: str) -> str:
+        """One line with its section name, cut around `word` when too long."""
         [text, marked] = self._db.execute(
             "SELECT text, highlight(l, 0, char(1), char(2)) FROM l WHERE l MATCH ? AND rowid = ?",
-            (_any_of(sorted(words)), row)).fetchone()
+            (_any_of([word]), row)).fetchone()
         section = self._sections[row]
         if text.startswith("## "):
             return section[:_LINE_CHARS]
