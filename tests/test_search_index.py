@@ -158,3 +158,14 @@ def test_missing_fts5_is_a_clear_error(monkeypatch):
     monkeypatch.setattr(search_index.sqlite3, "connect", lambda *a, **k: NoFts5())
     with pytest.raises(SearchUnavailable, match="FTS5"):
         SearchIndex([D("a", "text")])
+
+
+# ---------- counting ----------
+
+def test_count_with_and_without_a_lowest_score():
+    ix = SearchIndex([D("a", "sync quota"), D("b", "sync"), D("c", "sync"), D("d", "other")])
+    best = ix.search("sync quota", ALL)[0].score
+    assert ix.count("sync quota", ALL) == 3
+    assert ix.count("sync quota", ALL, at_least=best) == 1
+    assert ix.count("sync quota", lambda d: d.id != "a", at_least=best) == 0
+    assert ix.count("?!", ALL) == 0

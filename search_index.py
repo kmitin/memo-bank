@@ -86,15 +86,26 @@ class SearchIndex:
             return []
         wanted = query.strip().lower()
         with self._lock:
-            rows = self._db.execute(
-                f"SELECT rowid, -bm25(d, {_WEIGHTS}) FROM d WHERE d MATCH ?", (_any_of(words),))
-            found = [(number, score) for number, score in rows if keep(self._docs[number])]
+            found = self._scores(words, keep)
             found.sort(key=lambda row: (self._docs[row[0]].id.lower() != wanted, -row[1],
                                         self._docs[row[0]].id, row[0]))
             found = found[:limit]
             weights = self._word_weights(words) if found else {}
             return [Match(self._docs[number], score, self._excerpt(number, weights))
                     for number, score in found]
+
+    def count(self, query: str, keep: Callable[[Any], bool], at_least: float = 0.0) -> int:
+        """How many documents that pass `keep` match with at least this score."""
+        words = _words(query)
+        if not words:
+            return 0
+        with self._lock:
+            return sum(score >= at_least for _, score in self._scores(words, keep))
+
+    def _scores(self, words: list[str], keep: Callable[[Any], bool]) -> list[tuple[int, float]]:
+        rows = self._db.execute(
+            f"SELECT rowid, -bm25(d, {_WEIGHTS}) FROM d WHERE d MATCH ?", (_any_of(words),))
+        return [(number, score) for number, score in rows if keep(self._docs[number])]
 
     def _word_weights(self, words: list[str]) -> dict[str, float]:
         """BM25's rarity weight for each word that occurs anywhere."""

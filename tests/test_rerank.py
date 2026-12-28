@@ -287,3 +287,20 @@ def test_exact_id_stays_first_even_when_scored_lowest_of_many(tmp_path):
     rec = Recorder({f"rule{i:02}": 0.5 for i in range(1, 14)})
     out = mb.search_live_reranked(fed, rerank.Reranker(score_fn=rec), "rule00")
     assert out["results"][0]["id"] == "rule00" and len(out["results"]) == 10
+
+
+def test_drafts_are_listed_but_never_sent(tmp_path):
+    write_rule(tmp_path, "main", "live-one")
+    write_rule(tmp_path, "main", "idea", status="draft")
+    fed, rec = mb.load_federation([mb.SliceRef("main", tmp_path)]), Recorder({"live-one": 0.9})
+    out = mb.search_live_reranked(fed, rerank.Reranker(score_fn=rec), "contract")
+    assert [d["id"] for d in out["drafts"]] == ["idea"]
+    assert [card["title"] for card in rec.cards] == ["live-one"]
+
+
+def test_reranked_search_counts_archive_matches_against_real_matches(island):
+    """Padding has score 0; it must not make every archive document count."""
+    rr = rerank.Reranker(score_fn=Recorder({"Broad Src": 0.9}))
+    out = mb.search_live_reranked(_fed(island), rr, "foo bar widgets regression")
+    assert len(out["results"]) == 2 and out["archive_matches"] == 0
+    assert mb.search_live_reranked(_fed(island), rr, "legacy")["archive_matches"] == 1

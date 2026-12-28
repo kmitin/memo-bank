@@ -465,11 +465,35 @@ def _archived(subproject: str | None, feature: str | None):
                       and wanted in f"{d.id} {d.title}".lower())
 
 
+def _left_out(index: SearchIndex, query: str, subproject: str | None, kind: str | None,
+              matches: list[Match]) -> dict[str, Any]:
+    """What docs.search_live found but does not return as results: up to three
+    drafts, and how many archive docs match at least as well as the last of its
+    `matches` (all that match, when it has none)."""
+    def draft(d: CorpusDoc) -> bool:
+        return (d.kind in DOC_KINDS_LIVE and d.indexed and d.status == "draft"
+                and subproject in (None, d.subproject) and kind in (None, d.kind))
+
+    return {
+        "drafts": [{**_summary(m), "note": "draft: not approved, not a rule"}
+                   for m in index.search(query, draft, limit=3)],
+        "archive_matches": index.count(query, _archived(subproject, None),
+                                       matches[-1].score if matches else 0.0),
+    }
+
+
+def _search_live(index: SearchIndex, query: str, subproject: str | None,
+                 kind: str | None) -> dict[str, Any]:
+    matches = index.search(query, _live(subproject, kind))
+    return {"results": [_summary(m) for m in matches],
+            **_left_out(index, query, subproject, kind, matches)}
+
+
 def tool_search_live(corpus: Corpus, query: str, subproject: str | None = None,
-                     kind: str | None = None) -> list[dict[str, Any]]:
-    """docs.search_live — content search over HOT docs (specs + state).
-    Archive is excluded by construction (distinct tool: search_archive)."""
-    return [_summary(m) for m in corpus.index().search(query, _live(subproject, kind))]
+                     kind: str | None = None) -> dict[str, Any]:
+    """docs.search_live — content search over HOT docs (specs + state). Archive
+    and drafts are never results; the answer says when they match."""
+    return _search_live(corpus.index(), query, subproject, kind)
 
 
 def tool_search_archive(corpus: Corpus, query: str, feature: str | None = None,
@@ -493,8 +517,8 @@ def _compose_candidates(corpus: Corpus, question: str | None, path: str | None,
             if is_governing(d) and tagset & {t.lower() for t in d.tags}:
                 ordered.append(d.id)
     if question:
-        for s in tool_search_live(corpus, question):
-            ordered.append(s["id"])
+        for m in corpus.index().search(question, is_governing):
+            ordered.append(m.doc.id)
     seen: set[str] = set()
     out: list[CorpusDoc] = []
     for did in ordered:
@@ -785,8 +809,8 @@ def fed_resolve_path(fed: Federation, path: str, slice: str | None = None) -> di
 def fed_search_live(fed: Federation, query: str, subproject: str | None = None,
                     kind: str | None = None) -> dict[str, Any]:
     """Federated docs.search_live — one ranking over all slices."""
-    return _envelope(fed, [_summary(m) for m in
-                           fed.index().search(query, _live(subproject, kind))])
+    answer = _search_live(fed.index(), query, subproject, kind)
+    return {**_envelope(fed, None), **answer}
 
 
 def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
@@ -807,7 +831,9 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
     def keep(d: CorpusDoc) -> bool:  # shared rules never leave this machine
         return live(d) and d.corpus_name not in shared
 
-    matches = ctx.index().search(query, keep, limit=reranker.shortlist)
+    index = ctx.index()
+    matches = index.search(query, keep, limit=reranker.shortlist)
+    left_out = _left_out(index, query, subproject, kind, matches[:10])
     if len(matches) < reranker.shortlist:
         corpora = ctx.slices.values() if isinstance(ctx, Federation) else [ctx]
         found = {id(m.doc) for m in matches}
@@ -826,8 +852,8 @@ def search_live_reranked(ctx: "Corpus | Federation", reranker: Any, query: str,
             meta["excluded_sources"] = sorted(shared)
             if not meta.get("governing_doc_found"):
                 meta["governing_doc_found"] = None
-        return {**_envelope(ctx, hits), "rerank": meta}
-    return {"results": hits, "rerank": meta}
+        return {**_envelope(ctx, hits), **left_out, "rerank": meta}
+    return {"results": hits, **left_out, "rerank": meta}
 
 
 def fed_search_archive(fed: Federation, query: str, feature: str | None = None,
