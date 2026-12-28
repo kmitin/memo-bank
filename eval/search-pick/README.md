@@ -1,7 +1,7 @@
 # Does search help an agent open the right document?
 
-A model gets a question and the complete answer of `docs.search_live`, and names
-the one document it would open first. Two versions of memo-bank are compared on
+A model gets a question and the answer of `docs.search_live`, cut to the fields
+needed to choose, and names the one document it would open first. Two versions of memo-bank are compared on
 the same questions, three times per model.
 
 The new version passes only if all three hold:
@@ -17,8 +17,16 @@ the top of [pick.py](pick.py).
 ## Results
 
 28 December 2026: 90 new questions over 54 documents in seven private projects,
-written by an agent that saw only the documents. Old is 0.5.0; new is SQLite FTS5
+written by an agent from the documents. Old is 0.5.0; new is SQLite FTS5
 with three matching lines, drafts and an archive count.
+
+The question writer was not fully blind: it never saw a search result, but its
+instructions mentioned that the new search would use SQLite FTS5 and BM25. That
+may favour the new search slightly.
+
+The numbers are for commit `4390714`. The review after it changed how identifiers
+with underscores match, how long lines are cut and how decomposed Unicode is read;
+the test was not repeated.
 
 | | old | new | change (95% interval) |
 |---|---|---|---|
@@ -38,7 +46,8 @@ Looking closer, after the verdict was known:
   search's wrong answers opened an approved document that does not cover the topic.
 - On questions that do have an answer, one of 480 answers opened a draft instead.
 
-The answers are longer: 4,654 characters on average instead of 2,850.
+What the model read is longer: 4,654 characters on average instead of 2,850. The
+server's full answers are longer still, because they carry more fields.
 
 Other checks: an exact id came first for all 54 documents. With 1,000 generated
 documents of 8 KB, building the index took 0.3 s and a search 26 ms (median).
