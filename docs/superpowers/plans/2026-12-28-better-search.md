@@ -77,7 +77,7 @@ At most 6 calls at once, 120 s timeout, one output file per batch, and finished 
 
 - [ ] **Step 5: Score today's search.**
 
-Run: `python eval/search-pick/pick.py --engine <temporary worktree of 5f2c8dd> --data $EVAL --label old`
+Run: `python eval/search-pick/pick.py --engine <temporary worktree of 680ce9e> --data $EVAL --label old`
 Expected: every batch done. Do not look at individual questions from here on; tuning on them would spoil the test.
 
 - [ ] **Step 6: Commit** `eval/search-pick/` only: `eval: add a document-choice test for search`

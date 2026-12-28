@@ -24,7 +24,7 @@ The question writer was not fully blind: it never saw a search result, but its
 instructions mentioned that the new search would use SQLite FTS5 and BM25. That
 may favour the new search slightly.
 
-The numbers are for commit `4390714`. The review after it changed how identifiers
+The numbers are for commit `e4bae1e`. The review after it changed how identifiers
 with underscores match, how long lines are cut and how decomposed Unicode is read;
 the test was not repeated.
 
