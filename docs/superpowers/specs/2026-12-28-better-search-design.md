@@ -1,6 +1,6 @@
 # Better search with SQLite FTS5: design
 
-Issue: kmitin/memo-bank#7 · Branch: `feat/better-search` · Date: 2026-12-28 · Status: waiting for the owner's approval
+Issue: kmitin/memo-bank#7 · Branch: `feat/better-search` · Date: 2026-12-28 · Status: approved by the owner, 2026-12-28
 
 ## Why
 
