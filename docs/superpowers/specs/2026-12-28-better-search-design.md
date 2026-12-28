@@ -18,7 +18,6 @@ docs.search_live("import still running when the next one starts")
 results          active specs and state docs, best first, as today
   snippet        up to three matching lines, each with its section name
 drafts           up to three matching drafts: "not approved, not a rule"
-other_documents  up to three matches from extra folders the project lists: "reference, not a rule"
 ```
 
 1. **Ranking uses SQLite FTS5 and its built-in BM25.** Rare words count more, long documents get no
@@ -29,8 +28,6 @@ other_documents  up to three matches from extra folders the project lists: "refe
    as possible.
 4. **Drafts are no longer hidden silently.** Today a project with 2 active docs and 13 drafts
    answers as if the drafts did not exist.
-5. **A project can add folders to search**, with `search_globs` in `.island-slices.json`:
-   `"search_globs": ["services/**/*.md", "infrastructure/**/*.md"]`. Without the setting nothing changes.
 
 `docs.search_archive` gets the same ranking and excerpts.
 
@@ -54,27 +51,32 @@ other_documents  up to three matches from extra folders the project lists: "refe
   more to compare with.
 - **One index covers all sources of a server.** Scores from separate indexes cannot be compared.
 - **Built at the first search, rebuilt when a source changes**, using the change check that exists today.
-- **`search_globs` files get a second index**, so they cannot change how the rules are ranked. Their
-  change check compares file times and sizes instead of reading every file, and runs only on
-  `search_live`. They have no id: the agent opens them by path.
+- **The SQLite database lives in memory, one per server process.** Measured on real Markdown files (the last row is the same 1,017 files three times):
+
+  | files | build, once per session | open a saved file instead | one search | size of the index |
+  |---|---|---|---|---|
+  | 48 | 22 ms | 0.2 ms | 0.3 ms | 3 MB |
+  | 1,017 | 0.6 s | 0.3 ms | 4 ms | 47 MB |
+  | 3,051 | 2.1 s | 0.4 ms | 11 ms | 139 MB |
+
+  A saved file would save at most that build time. In return it needs a place to live, protection
+  when several agents write at once, and a rebuild whenever a document changes. It is not worth it yet.
 - **Question text is always quoted** before it reaches FTS5, so `AND`, `*` or `"` in a question is
   plain text.
 - **`score` changes scale.** Higher is still better. It is only comparable within one answer.
 
 ## Safety rules
 
-- Drafts and other documents never appear in `results`, `docs.resolve_path`, `docs.compose_context`,
+- Drafts never appear in `results`, `docs.resolve_path`, `docs.compose_context`,
   coverage or drift.
-- Other documents and drafts are never sent to the optional online reranker. Shared rules stay
+- Drafts are never sent to the optional online reranker. Shared rules stay
   excluded from it, as now.
-- `search_globs` cannot reach outside the project folder, also not through links. `.git`,
-  dependency folders and hidden folders are always skipped.
 - Search works without a network connection and writes no files.
 
 ## Evidence so far
 
 Two models chose which document to open for 101 questions with a known answer, three runs each. "New"
-is a prototype of this design without `search_globs`.
+is a prototype of this design.
 
 | | today | new | difference, 95% interval |
 |---|---|---|---|
@@ -85,7 +87,6 @@ is a prototype of this design without `search_globs`.
 | Average size of an answer, characters | 2,400 | 4,300 | |
 
 - Most of the gain comes from the excerpts. Changing only the ranking moved neither model.
-- For 984 Markdown files (13 MB): 0.6 s to build, 6 ms per search, about 90 ms to check for changes.
 - **The questions were used while designing this**, so they cannot prove it.
 
 ## Done when
@@ -102,8 +103,9 @@ is a prototype of this design without `search_globs`.
 
 ## Not included
 
-- An index saved on disk. Building in memory takes under a second for about 1,000 files. Look again when it
-  passes 2 seconds.
+- Documents outside `docs/`, and documents in `docs/` without a header. A separate survey is looking at
+  which files memo-bank should see. This design works the same however that is decided.
+- An index saved on disk. Look again when building takes more than 2 seconds, at about 3,000 files.
 - Ranking one project above another. It is decided with the shared rules, which come next.
 - A `description` field, vector search, spelling correction, translation.
 - Which section `docs.compose_context` picks. It gets the new document order only.
@@ -113,8 +115,7 @@ is a prototype of this design without `search_globs`.
 - Trimming long lines around the matching words, not from the start of the line.
 - What to do if a Python has no FTS5. Every Python on the owner's machine has it. Suggested: a clear
   error from the search tools only, with file lookup still working.
-- The wording of the tool description and the `memo-bank-query` skill, which must explain `drafts`
-  and `other_documents`.
+- The wording of the tool description and the `memo-bank-query` skill, which must explain `drafts`.
 
 ## Order of work
 
