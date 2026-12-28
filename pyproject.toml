@@ -29,6 +29,7 @@ build-backend = "setuptools.build_meta"
 py-modules = [
     "memo_bank",
     "rerank",
+    "search_index",
     "cli",
     "doc_validator",
     "project_config",
