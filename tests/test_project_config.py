@@ -36,3 +36,28 @@ def test_reads_extended_fields(tmp_path):
     assert cfg.benchmark_tasks_path == (tmp_path / "data/tasks.yaml").resolve()
     assert cfg.gold_queries_path == (tmp_path / "data/gold.yaml").resolve()
     assert cfg.schema_path == (tmp_path / "docs/specs/schema.md").resolve()
+
+
+def test_flat_registry_compatibility(tmp_path):
+    cfg = pc.load(_write(tmp_path, {"slices": [{"name": "one", "root": "."}]}))
+    assert pc.lineage(cfg.slices, "one") == ["one"]
+
+
+def test_deep_lineage(tmp_path):
+    names = [f"level-{n}" for n in range(100)]
+    entries = [{"name": name, "root": name, "parent": names[i-1] if i else None}
+               for i, name in enumerate(names)]
+    cfg = pc.load(_write(tmp_path, {"slices": entries[::-1], "rules_root": "policies",
+                                    "environment_rules_root": str(tmp_path.parent)}))
+    assert pc.lineage(cfg.slices, names[-1]) == names
+    assert {r.name: r.root for r in cfg.slices if r.shared} == {
+        "@environment": tmp_path.parent, "@island": tmp_path / "policies"}
+
+
+def test_invalid_parent_chains(tmp_path):
+    import pytest
+    for pairs in [[("api", "missing")], [("api", "api")], [("api", None), ("api", None)],
+                  [("api", "web"), ("web", "api")], [("@island", None)]]:
+        with pytest.raises(ValueError, match=pairs[0][0]):
+            pc.load(_write(tmp_path, {"slices": [
+                {"name": name, "root": name, "parent": parent} for name, parent in pairs]}))

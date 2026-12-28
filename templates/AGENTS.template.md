@@ -59,16 +59,17 @@ REPLACE: list the live specs grouped by area/slice, e.g.
 ## Tooling (from the repo root)
 
 ```bash
-make validate        # frontmatter + cross-ref validator
-make test            # docs-validator + memo-bank suites
-make coverage-loop   # demand-driven coverage loop (non-blocking)
-make install-hooks   # install the coverage-loop pre-commit hook into every repo
-make index           # regenerate docs/index.json
+make validate        # frontmatter + cross-ref validator; refreshes docs/index.json
+make drift-check     # governed code changed since its doc's last_reviewed (non-blocking)
+make coverage-loop   # staged code with no governing spec (non-blocking)
+make docs-check      # all three
+make install-hooks   # install hooks/pre-commit into .git/hooks
 ```
 
-The coverage loop runs on commit (hooks): editing source under `source_globs` with
-no governing spec surfaces it in a ranked spec-wanted backlog. `coverage_loop.py
---render` shows it.
+The pre-commit hook blocks on validator errors in staged docs and restages
+`docs/index.json`; coverage and drift only print warnings. Editing source under
+`source_globs` with no governing spec surfaces it in a ranked spec-wanted backlog
+(`.memobank-backlog.json`); `memobank coverage --render` shows it.
 
 ## Conventions
 
@@ -88,4 +89,3 @@ decision/ADR.
 ## Deep state
 
 - REPLACE: pointer to the project's current-state / handoff doc, if any.
-- Reusing the framework elsewhere: `docs/_design/memo-bank-adoption.md`.

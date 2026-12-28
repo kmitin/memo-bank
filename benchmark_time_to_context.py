@@ -49,37 +49,31 @@ def load_tasks(path) -> list[tuple[str, str, str]]:
 
 
 def run(fed: mb.Federation, tasks) -> dict:
-    if not tasks:
-        return {"total_tasks": 0, "covered_tasks": 0, "coverage_rate": 0.0,
-                "median_reads_over_covered": None, "max_reads_over_covered": None,
-                "rows": []}
     rows = []
     for subproject, path, intent in tasks:
-        resolved = mb.fed_resolve_path(fed, path)
+        resolved = mb.fed_resolve_path(fed, path, slice=subproject)
         hits = resolved["results"]
-        if hits:
-            top = hits[0]
-            got = mb.fed_get(fed, top["id"])
-            covered = "error" not in got
-            reads = 2 if covered else 1
-            rows.append({
-                "subproject": subproject, "path": path, "intent": intent,
-                "covered": covered, "reads": reads,
-                "governing_doc": top["id"], "matched_glob": top["matched_glob"],
-                "n_candidates": len(hits),
-            })
-        else:
-            rows.append({
-                "subproject": subproject, "path": path, "intent": intent,
-                "covered": False, "reads": None,
-                "governing_doc": None, "matched_glob": None, "n_candidates": 0,
-            })
+        status = resolved.get("coverage", "incomplete")
+        top = hits[0] if hits else {}
+        if status == "project":
+            got = mb.fed_get(fed, top["id"], corpus=top["corpus"])
+            if "error" in got:
+                status = "incomplete"
+        rows.append({
+            "subproject": subproject, "path": path, "intent": intent,
+            "covered": status == "project", "coverage": status,
+            "reads": 2 if status == "project" else None,
+            "governing_doc": top.get("id"), "matched_glob": top.get("matched_glob"),
+            "n_candidates": len(hits),
+        })
     covered = [r for r in rows if r["covered"]]
     reads_covered = [r["reads"] for r in covered]
     return {
         "total_tasks": len(rows),
         "covered_tasks": len(covered),
-        "coverage_rate": round(len(covered) / len(rows), 2),
+        "shared_only_tasks": sum(r["coverage"] == "shared_only" for r in rows),
+        "incomplete_tasks": sum(r["coverage"] == "incomplete" for r in rows),
+        "coverage_rate": round(len(covered) / len(rows), 2) if rows else 0.0,
         "median_reads_over_covered": (
             statistics.median(reads_covered) if reads_covered else None),
         "max_reads_over_covered": (max(reads_covered) if reads_covered else None),
@@ -107,6 +101,7 @@ def main() -> int:
     print(f"tasks: {result['total_tasks']}  "
           f"covered: {result['covered_tasks']}  "
           f"coverage_rate: {result['coverage_rate']}")
+    print(f"shared_only: {result['shared_only_tasks']}  incomplete: {result['incomplete_tasks']}")
     print(f"median reads (covered): {result['median_reads_over_covered']}  "
           f"(target <= 2)")
     print(f"max reads (covered): {result['max_reads_over_covered']}")
@@ -119,13 +114,9 @@ def main() -> int:
         doc = r["governing_doc"] or "(no live spec — gap)"
         print(f"{r['subproject']:10} {reads:5} {cov:3} {doc:28} {r['intent']}")
     print("=" * 78)
-    gaps = [r for r in result["rows"] if not r["covered"]]
-    if gaps:
-        print(f"\nCOVERAGE GAPS ({len(gaps)}): areas with no governing live "
-              f"spec yet — the corpus mechanism is fast, but these paths are "
-              f"not yet described. This is the real bottleneck, not retrieval.")
-        for r in gaps:
-            print(f"  - {r['subproject']}: {r['path']}  ({r['intent']})")
+    for row in result["rows"]:
+        if not row["covered"]:
+            print(f"  {row['subproject']}:{row['path']} - {row['coverage']}")
     return 0
 
 

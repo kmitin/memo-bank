@@ -5,6 +5,7 @@ state to a tool-owned backlog store. Non-blocking (always exits 0).
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,47 +28,50 @@ def is_code_path(rel: str, source_globs: list[str]) -> bool:
 
 
 def changed_files(root: Path, base: str | None, staged: bool) -> list[str]:
-    """Repo-relative changed paths in `root` (its own git repo)."""
-    if staged:
-        cmd = ["git", "-C", str(root), "diff", "--name-only", "--cached"]
-    else:
-        ref = base or "main"
-        cmd = ["git", "-C", str(root), "diff", "--name-only", f"{ref}...HEAD"]
-    out = subprocess.run(cmd, capture_output=True, text=True)
-    if out.returncode != 0:
-        return []
-    return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    """Return slice-relative changes. Failed Git comparisons are incomplete."""
+    args = ["--cached"] if staged else [f"{base or 'main'}...HEAD"]
+    out = subprocess.run(["git", "-C", str(root), "diff", "--relative", "--name-only",
+                          "-z", *args, "--", "."], capture_output=True, check=True)
+    return [os.fsdecode(p) for p in out.stdout.split(b"\0") if p]
 
 
-def _is_covered(fed, rel_path: str) -> bool:
-    return bool(mb.fed_resolve_path(fed, rel_path)["results"])
-
-
-def collect_misses(fed, refs, base, staged, source_globs) -> list[Miss]:
-    """Uncovered, code-relevant changed files across all slices."""
-    misses: list[Miss] = []
-    for ref in refs:
-        for rel in changed_files(ref.root, base, staged):
-            if not is_code_path(rel, source_globs):
-                continue
-            if not _is_covered(fed, rel):
-                misses.append(Miss(path=rel, slice=ref.name))
-    return misses
-
-
-def now_covered(fed, entries) -> list[str]:
-    """Backlog paths that now resolve to a governing spec (demand satisfied)."""
-    return [e.path for e in entries if _is_covered(fed, e.path)]
+def now_covered(fed, entries) -> list[tuple[str, str]]:
+    return [(e.slice, e.path) for e in entries
+            if mb.fed_resolve_path(fed, e.path, slice=e.slice).get("coverage") == "project"]
 
 
 def run(registry_path: Path, base: str | None, staged: bool, store_path: Path) -> dict:
     cfg = load_project_config(registry_path)
     fed = mb.load_federation(cfg.slices)
     store = LocalBacklogStore(store_path)
-    misses = collect_misses(fed, cfg.slices, base, staged, cfg.source_globs)
-    removals = now_covered(fed, store.load())
+    gaps, incomplete = [], {}
+    for ref in cfg.slices:
+        if ref.shared:
+            continue
+        unavailable = mb.fed_resolve_path(fed, ".", slice=ref.name)["unavailable"]
+        if unavailable:
+            incomplete[ref.name] = "unavailable: " + ", ".join(unavailable)
+            continue
+        try:
+            files = changed_files(ref.root, base, staged)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            incomplete[ref.name] = str(exc)
+            continue
+        for path in files:
+            if not is_code_path(path, cfg.source_globs):
+                continue
+            target = mb.owner(cfg.slices, ref.root / path)
+            if target is None:
+                incomplete[ref.name] = "ambiguous source root"
+            elif target == ref:
+                status = mb.fed_resolve_path(fed, path, slice=ref.name)["coverage"]
+                if status != "project":
+                    gaps.append(dict(slice=ref.name, path=path, coverage=status))
+    misses = [Miss(g["path"], g["slice"]) for g in gaps if g["slice"] not in incomplete]
+    removals = now_covered(fed, [e for e in store.load() if e.slice not in incomplete])
     res = store.reconcile(misses, removals)
     return {
+        "gaps": gaps, "incomplete": incomplete,
         "uncovered": sorted(m.path for m in misses),
         "added": res.added,
         "incremented": res.incremented,
@@ -96,12 +100,14 @@ def main() -> int:
 
     rep = run(args.registry, base=args.base, staged=(args.mode == "staged"),
               store_path=store_path)
+    for name, reason in rep["incomplete"].items():
+        print(f"⚠ incomplete coverage for {name}: {reason}", file=sys.stderr)
     if rep["uncovered"]:
-        print(f"⚠ {len(rep['uncovered'])} changed file(s) have no governing spec "
+        print(f"⚠ {len(rep['uncovered'])} changed file(s) lack a project rule "
               f"— added to the spec-wanted backlog ({store_path}):", file=sys.stderr)
-        for p in rep["uncovered"]:
-            print(f"  - {p}", file=sys.stderr)
-    else:
+        for gap in rep["gaps"]:
+            print(f"  - {gap['slice']}:{gap['path']} ({gap['coverage']})", file=sys.stderr)
+    elif not rep["incomplete"]:
         print("✓ all changed code paths are covered by a governing spec.", file=sys.stderr)
     print(f"backlog: +{len(rep['added'])} new, ~{len(rep['incremented'])} seen-again, "
           f"-{len(rep['removed'])} satisfied; {rep['backlog_size']} open.", file=sys.stderr)

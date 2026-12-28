@@ -47,11 +47,14 @@ order, in every spec; no other top-level sections):
 REQUIRED frontmatter fields (schema-frontmatter-v1, frozen):
   id           stable kebab-case slug; NEVER renamed; the cross-ref handle
   kind         spec
-  subproject   umbrella | server | frontend | game-app
+  subproject   {{subprojects}}
   title        one line, what this governs
   owner        a person, not "the team"
   status       active   (a shipped contract; use sparingly until the rule is real)
   last_reviewed  YYYY-MM-DD
+  inheritance  A child named by parent in the registry inherits matching rules.
+               Use ["**"] for the entire branch. Shared corpora use quoted
+               subproject names "@environment" or "@island".
   applies_to   glob list, RELATIVE TO THIS SUBPROJECT'S ROOT — the closest-wins
                precedence surface. Make it as NARROW as the rule truly governs;
                broad globs (e.g. src/**) cause cross-slice ties. Avoid docs/**/*.md.

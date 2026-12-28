@@ -50,7 +50,8 @@ memobank benchmark --federation .island-slices.json                # time-to-con
 ```
 
 `init` writes only what the project owns — `.island-slices.json`, `AGENTS.md`,
-the corpus skeleton, and the authoring templates. **No engine code is copied**,
+a `Makefile`, `.mcp.json`, the corpus skeleton, the authoring templates and
+`hooks/pre-commit` (installed into `.git/hooks` too). **No engine code is copied**,
 so a project can never carry a forked engine that ages out of sync.
 
 ## See it work
@@ -276,8 +277,7 @@ search and synonym expansion on vocabulary-mismatch queries, and reliably report
 
 Working software, used on real projects — not a polished product. Known rough
 edges: the `island`/`slices` vocabulary is inherited from the first project that
-used it; `memobank init` doesn't install the git hook (copy `hooks/pre-commit`
-yourself); `last_reviewed` is date-granular, so same-day edits after a refresh
+used it; `last_reviewed` is date-granular, so same-day edits after a refresh
 re-flag; `mcp` is pinned `<2` (2.x changes the `Server` API — untested).
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -285,3 +285,37 @@ Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Find the concrete document for a file
+
+Use the [Commerce example](SCAFFOLDING.md#share-documentation-across-projects)
+to connect an environment, island and nested projects. These lookups are equivalent:
+
+```python
+docs.resolve_path(path="checkout/api/refunds/src/retry.py")
+docs.resolve_path(slice="refunds", path="src/retry.py")
+```
+
+Look at `lineage` and `results`. Each result includes the source `corpus`, its local
+`path`, a `document_path` relative to the registry (absolute for outside sources),
+and the matching pattern. Open the exact source with
+`docs.get(corpus="refunds", id="retry-id")` or
+`docs.get_section(corpus="refunds", id="retry-id", section="Contract")`.
+A bare duplicate ID returns `ambiguous_id`. If a path has no unique owner,
+specify the slice explicitly. Context bundles retain references even at a tiny budget.
+
+Coverage is independent per slice and path. A project or ancestor project rule
+counts as `project`. Only environment or island rules means `shared_only` and
+the local gap stays open. No matches means `uncovered`. An inaccessible ancestor
+means `incomplete`. Check the reported sources before relying on a partial result.
+Existing backlog counts keep their recorded slice. Historic merged hits cannot
+be reassigned retrospectively. Shared rule sources stay out of remote reranking.
+
+Both serving modes use saved Markdown as the source of truth. They check
+content on each request, including edits that preserve timestamps. Malformed
+Markdown frontmatter makes the affected source unavailable until repaired.
+The generated index remains available to other consumers. Active indexed
+specs and state documents govern files. Drafts and retired rules remain
+readable by ID. An optional `valid_until` date is inclusive. Starting the
+next local day, the rule still applies and both lookup and drift flag it
+for review.

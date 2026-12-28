@@ -19,3 +19,11 @@ def test_run_empty_tasks_does_not_crash():
     assert result["total_tasks"] == 0
     assert result["coverage_rate"] == 0.0
     assert result["rows"] == []
+
+
+def test_project_coverage_includes_ancestors(commerce):
+    result = b.run(commerce, [("web", "src/retry.py", "edit"),
+                              ("catalog", "src/retry.py", "edit")])
+    assert result["covered_tasks"] == 1
+    assert result["shared_only_tasks"] == 1
+    assert result["rows"][0]["governing_doc"] == "payment-attempt"

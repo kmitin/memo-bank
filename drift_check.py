@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-import frontmatter  # noqa: E402
+from datetime import date
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -35,6 +35,7 @@ class DriftFinding:
     slice: str
     last_reviewed: str
     changed: list[str]
+    expired: bool = False
 
 
 def governed_changes(applies_to: list[str], changed: set[str], self_rel: str) -> list[str]:
@@ -56,9 +57,10 @@ def _changed_since(root: Path, since: str) -> set[str]:
         ["git", "-C", str(root), "diff", "--name-only", "--cached"],
     ]
     for cmd in cmds:
+        cmd.extend(["--relative", "-z", "--", "."])
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode == 0:
-            out |= {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+            out.update(p for p in r.stdout.split("\0") if p)
     return out
 
 
@@ -114,37 +116,45 @@ def find_adapter_drift(root: Path, slice_name: str) -> list[DriftFinding]:
     return findings
 
 
-def find_drift(fed) -> list[DriftFinding]:
-    """For each hot doc carrying last_reviewed + applies_to, find governed files
-    that changed since the review."""
+def find_drift(fed, today: date | None = None) -> list[DriftFinding]:
+    """Evaluate every active rule against files in each receiving project."""
+    today = today or date.today()
     findings: list[DriftFinding] = []
-    cache: dict[tuple[str, str], set[str]] = {}
+    cache: dict[tuple[Path, str], set[str]] = {}
     seen_roots: set[Path] = set()
+    consumers = {}
+    for ref in fed.refs:
+        if not ref.shared and ref.name in fed.slices:
+            branch = mb.lineage(fed.refs, ref.name)
+            for source in fed.refs:
+                if source.shared or source.name in branch:
+                    consumers.setdefault(source.name, []).append(ref)
+
     for name, corpus in fed.slices.items():
         for d in corpus.by_id.values():
-            if d.kind not in ("spec", "state") or not d.indexed or not d.applies_to:
+            if not mb.is_governing(d):
                 continue
-            try:
-                lr = frontmatter.load(d.corpus_root / d.rel_path).get("last_reviewed")
-            except Exception:
-                continue
-            if not lr:
-                continue
-            lr = str(lr)
-            key = (str(d.corpus_root), lr)
-            if key not in cache:
-                cache[key] = {f for f in _changed_since(d.corpus_root, lr)
-                              if not f.startswith(_META_PREFIXES)}
-            changed = governed_changes(d.applies_to, cache[key], d.rel_path)
-            if changed:
-                findings.append(DriftFinding(doc_id=d.id, slice=name,
-                                             last_reviewed=lr, changed=changed))
+            expired = mb.is_expired(d, today)
+            lr = str(d.last_reviewed or "")
+            changes = []
+            for ref in consumers.get(name, []):
+                if not lr or not d.applies_to:
+                    continue
+                key = (ref.root, lr)
+                if key not in cache:
+                    cache[key] = {f for f in _changed_since(ref.root, lr)
+                                  if not f.startswith(_META_PREFIXES)
+                                  and mb.owner(fed.refs, ref.root / f) == ref}
+                for path in governed_changes(d.applies_to, cache[key], d.rel_path):
+                    changes.append(path if name == ref.name else f"{ref.name}:{path}")
+            if changes or expired:
+                findings.append(DriftFinding(d.id, name, lr, sorted(changes), expired))
     # Artifacts from other methodologies, per slice. Roots come from the registry,
     # not from a loaded doc: a slice with an empty corpus still has adapters worth
     # checking, and deriving the root from "some doc" would silently fall back to
     # the process's cwd.
     for ref in getattr(fed, "refs", []):
-        if ref.root in seen_roots:
+        if ref.shared or ref.root in seen_roots or ref.name in fed.unreachable:
             continue
         seen_roots.add(ref.root)
         findings.extend(find_adapter_drift(ref.root, ref.name))
@@ -154,14 +164,16 @@ def find_drift(fed) -> list[DriftFinding]:
 def run(registry_path: Path) -> int:
     fed = mb.load_federation(load_project_config(registry_path).slices)
     findings = find_drift(fed)
+    if fed.unreachable:
+        print(f"⚠ incomplete drift check: {', '.join(fed.unreachable)}", file=sys.stderr)
     if findings:
-        print(f"⚠ {len(findings)} governing doc(s) may be stale — governed code changed "
-              f"since their last_reviewed; consider a memo-bank refresh:", file=sys.stderr)
+        print(f"⚠ {len(findings)} governing doc(s) need review:", file=sys.stderr)
         for f in findings:
             shown = ", ".join(f.changed[:5]) + (" …" if len(f.changed) > 5 else "")
-            print(f"  - {f.slice}:{f.doc_id} (last_reviewed {f.last_reviewed}) "
+            warning = " [expired]" if f.expired else ""
+            print(f"  - {f.slice}:{f.doc_id}{warning} (last_reviewed {f.last_reviewed}) "
                   f"— {len(f.changed)} changed: {shown}", file=sys.stderr)
-    else:
+    elif not fed.unreachable:
         print("✓ no doc drift: every governing doc is newer than its governed code.", file=sys.stderr)
     return 0  # non-blocking, always
 

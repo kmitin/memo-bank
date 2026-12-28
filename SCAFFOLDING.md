@@ -18,10 +18,10 @@ python3 -m venv .venv
 .venv/bin/memobank validate . --index docs/index.json
 ```
 
-Then install the hook (see *Known gaps*):
-```bash
-cp ~/Projects/memo-bank/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
-```
+`init` also installs the pre-commit hook into `.git/hooks` (hence `git init` first).
+It never overwrites a hook that isn't memo-bank's; `init --force` replaces an older
+memo-bank hook (and rewrites the other scaffold files). In a fresh clone with no
+custom hook, run `make install-hooks` after Git initialization.
 
 ## The three decisions
 
@@ -36,14 +36,49 @@ cp ~/Projects/memo-bank/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/
 ```
 .island-slices.json                   config (the whole adoption contract)
 AGENTS.md                             agent entry point; both loops baked in
-Makefile                              targets calling the installed `memobank`
+Makefile                              targets calling `memobank` (PATH, else .venv)
 .mcp.json                             merged — other servers preserved
+hooks/pre-commit                      versioned hook; `make install-hooks` copies it in
 docs/{specs,state,archive}/           corpus skeleton, per slice
 docs/_templates/spec-template.md      authoring template
 docs/specs/schema-frontmatter-v1.md   the canonical schema (now the project's own)
 ```
 
-**Zero engine files.** Nothing to fork, nothing to age out of sync.
+**Zero engine files.** Nothing to fork, nothing to age out of sync. The hook looks for `memobank` on PATH, in the island's `.venv/bin`, then at `$MEMOBANK`.
+
+The hook validates staged Markdown in each affected `docs/` tree, including
+registered projects nested in a monorepo. If validation fails, the commit stops
+and no generated index is staged. On success, the hook stages the corresponding
+`docs/index.json` files and leaves unstaged edits and untracked copies alone.
+Live MCP queries read saved Markdown. Coverage and drift remain advisory.
+
+## Upgrade an existing hook
+
+Update the installed engine first. Check both `hooks/pre-commit` and the active
+Git hook for customizations. Run `git config --get core.hooksPath` to check for
+a custom hook directory. The scaffold's `make install-hooks` overwrites
+`.git/hooks/pre-commit`.
+
+For an unmodified scaffold using the default Git hook directory, run these
+commands in the consuming repository. Replace the source path with your
+updated memo-bank checkout.
+
+```bash
+cp /path/to/memo-bank/hooks/pre-commit hooks/pre-commit
+make install-hooks
+git diff -- hooks/pre-commit
+```
+
+Commit the versioned hook so other clones can install it too. Repeat the
+installation in each separate Git repository that hosts a project.
+
+For a custom hook, keep its existing checks. Save the updated memo-bank script
+as `hooks/memo-bank-pre-commit` and add the following line before the active
+hook's final success exit. Skip `make install-hooks` for this setup.
+
+```sh
+sh "$(git rev-parse --show-toplevel)/hooks/memo-bank-pre-commit" || exit $?
+```
 
 ## Verify
 
@@ -69,8 +104,6 @@ every project, no per-project setup.
 
 ## Known gaps
 
-- **`memobank init` does not install the pre-commit hook** — do it manually (above),
-  or the loops never run on commit.
 - **MCP needs a session restart** — `.mcp.json` is read at startup.
 - `mcp` is pinned `<2` (2.x changes the `Server` API; untested).
 
@@ -79,3 +112,28 @@ every project, no per-project setup.
 Install the engine, repoint `.mcp.json` / Makefile / hook at `memobank`, move
 instance files out (corpus tests → `tests/`, eval data → `eval/`), delete the
 vendored engine directory, then verify as above.
+
+## Share documentation across projects
+
+Point each island's `.island-slices.json` at the environment it uses. Both optional
+rule roots contain their own `docs/`. Relative paths start beside the registry.
+
+```json
+{
+  "island": "commerce",
+  "environment_rules_root": "../work-rules",
+  "rules_root": "policies",
+  "slices": [
+    {"name": "checkout", "root": "checkout"},
+    {"name": "api", "root": "checkout/api", "parent": "checkout"},
+    {"name": "refunds", "root": "checkout/api/refunds", "parent": "api"},
+    {"name": "web", "root": "checkout/web", "parent": "checkout"}
+  ]
+}
+```
+
+Point other Work registries at the same environment directory. Leave it out
+for an independent project. In shared frontmatter quote the subproject value
+(`"@environment"` or `"@island"`). Use `applies_to: ["**"]` for all descendants.
+Each child names its immediate parent. Flat registries need no migration.
+Restart the server after changing the registry.
