@@ -18,6 +18,7 @@ docs.search_live("import still running when the next one starts")
 results          active specs and state docs, best first, as today
   snippet        up to three matching lines, each with its section name
 drafts           up to three matching drafts: "not approved, not a rule"
+archive_matches  how many archive documents match well; docs.search_archive shows them
 ```
 
 1. **Ranking uses SQLite FTS5 and its built-in BM25.** Rare words count more, long documents get no
@@ -28,6 +29,10 @@ drafts           up to three matching drafts: "not approved, not a rule"
    as possible.
 4. **Drafts are no longer hidden silently.** Today a project with 2 active docs and 13 drafts
    answers as if the drafts did not exist.
+
+5. **Search says when the archive has something.** `archive_matches` counts the archive documents
+   that match at least as well as the last result shown. With no results, it counts every match.
+   (Added 2026-12-28 after the file survey, approved by the owner.)
 
 `docs.search_archive` gets the same ranking and excerpts.
 

@@ -58,7 +58,7 @@
 
 - [ ] **Step 3: Check the questions.** Assert that every `expect` id is an active document in its corpus and that the counts are 40, 40 and 10. Remove any question that repeats one of the earlier 101 (`/private/tmp/claude-501/s/447915739488/scratchpad/storage/questions.json`) and have it replaced. Then freeze the file: write its SHA-256 to `$EVAL/README.md`.
 
-- [ ] **Step 4: Write `pick.py`.** It imports `memo_bank` from `--engine`, runs `fed_search_live` per question, and shows the model the complete `results`, plus `drafts` when present, keeping only `id`, `title`, `tags`, `status` and `snippet`. Ten questions per call, shuffled with seed 100 + run. The call is:
+- [ ] **Step 4: Write `pick.py`.** It imports `memo_bank` from `--engine`, runs `fed_search_live` per question, and shows the model the complete `results`, plus `drafts` and `archive_matches` when present, keeping only `id`, `title`, `tags`, `status` and `snippet`. Ten questions per call, shuffled with seed 100 + run. The call is:
 
 ```
 claude -p --model M --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --system-prompt "Answer exactly as asked."
@@ -256,14 +256,15 @@ def test_exact_id_stays_first_when_reranked(island):
 
 ---
 
-### Task 4: Say when drafts match
+### Task 4: Say when drafts or archive documents match
 
 **Files:**
 - Modify: `memo_bank.py`: `tool_search_live`, `fed_search_live`, `search_live_reranked`, `_compose_candidates`
 - Test: `tests/test_memo_bank.py`, `tests/test_rerank.py`
 
 **Interfaces:**
-- Produces: `drafts: list[dict]` in every `docs.search_live` answer, empty when none match. Each entry is `_summary(m)` plus `"note": "draft: not approved, not a rule"`. Direct mode now returns `{"results": [...], "drafts": [...]}` instead of a bare list, the shape reranked direct mode already has.
+- Produces: `archive_matches: int` in every `docs.search_live` answer: archive documents, after the same `subproject` filter, whose score is at least that of the last entry in `results`, or every matching archive document when `results` is empty. The `kind` filter does not apply to it. An exact id search is compared on scores like any other.
+- Produces: `drafts: list[dict]` in every `docs.search_live` answer, empty when none match. Each entry is `_summary(m)` plus `"note": "draft: not approved, not a rule"`. Direct mode now returns `{"results": [...], "drafts": [...], "archive_matches": n}` instead of a bare list, the shape reranked direct mode already has.
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -282,7 +283,7 @@ def test_only_drafts_are_listed_as_drafts(tmp_path, status): ...      # drafts =
 
 def test_at_most_three_drafts(tmp_path): ...                         # five match, three returned
 def test_draft_filters_follow_the_search(tmp_path): ...              # kind and subproject apply to drafts too
-def test_direct_mode_returns_results_and_drafts(tmp_path): ...       # set(out) == {"results", "drafts"}
+def test_direct_mode_returns_results_and_drafts(tmp_path): ...       # set(out) == {"results", "drafts", "archive_matches"}
 
 # tests/test_rerank.py
 def test_drafts_are_listed_but_never_sent(tmp_path):
@@ -290,10 +291,22 @@ def test_drafts_are_listed_but_never_sent(tmp_path):
     # and no card in rec.cards has the draft's title
 ```
 
-- [ ] **Step 2: Run them.** Expected: `KeyError: 'drafts'`.
+Also for the archive count, using the `island` fixture and small temporary projects:
+
+```python
+def test_archive_matches_are_counted(island):
+    out = mb.fed_search_live(_fed(island), "legacy regression")       # words only the archive has
+    assert out["results"] == [] and out["archive_matches"] == 1
+    assert mb.fed_search_live(_fed(island), "nonsenseword")["archive_matches"] == 0
+
+def test_weak_archive_matches_are_not_counted(tmp_path): ...
+    # an active document matches both query words, an archive document only the more common one: 0
+```
+
+- [ ] **Step 2: Run them.** Expected: `KeyError: 'drafts'` or `KeyError: 'archive_matches'`.
 - [ ] **Step 3: Implement.** A draft is a spec or state document with `indexed: true` and `status: draft`.
 - [ ] **Step 4: Run** `pytest`. Expected: everything passes, including the existing `test_only_active_governs`.
-- [ ] **Step 5: Commit** `feat(search): list matching drafts separately`
+- [ ] **Step 5: Commit** `feat(search): list matching drafts and count archive matches`
 
 ---
 
@@ -309,11 +322,13 @@ def test_drafts_are_listed_but_never_sent(tmp_path):
 def test_search_description_explains_drafts_and_word_forms():
     text = next(t.description for t in mb.TOOLS if t.name == "docs.search_live")
     assert "drafts" in text and "not rules" in text and "word forms" in text and "synonyms" in text
-    assert "drafts" in mb.RERANKED_SEARCH_DESCRIPTION
+    assert "archive_matches" in text
+    assert "drafts" in mb.RERANKED_SEARCH_DESCRIPTION and "archive_matches" in mb.RERANKED_SEARCH_DESCRIPTION
 ```
 
 - [ ] **Step 2: Run it.** Expected: FAIL.
 - [ ] **Step 3: Update the texts.** Each must say: ranked by words, no embeddings; word forms match in English ("deploy" finds "deployed") but "auth" still does not find "authentication", so adding synonyms still helps; `snippet` holds up to three matching lines with section names; `drafts` are not rules, so tell the user one exists instead of following it. In `README.md`, replace the two examples quoting scores 3.0 and 32.0: scores can no longer be compared between searches.
+Also: `archive_matches` above zero means `docs.search_archive` has something on the topic.
 - [ ] **Step 4: Add an `Unreleased` section** at the top of `CHANGELOG.md`: FTS5 ranking, three-line excerpts, exact id first, `drafts`, ten results over all sources instead of ten per source, and the new direct-mode answer shape.
 - [ ] **Step 5: Run** `pytest` and `grep -rn "32\.0\|bag-of-words" README.md skills memo_bank.py`. Expected: tests pass, no output from grep.
 - [ ] **Step 6: Commit** `docs: describe the new search`
