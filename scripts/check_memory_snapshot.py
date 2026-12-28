@@ -166,7 +166,8 @@ def _validate(root: Path) -> None:
     if not any(r.name == "@island" and r.root == served for r in parse_registry(registry)):
         raise SnapshotError(f"trunk registry does not set rules_root to {SERVED}")
     # A registered source could name a file that was not compared with the commit.
-    for path in spec_sources.artifact_paths(served):
+    artifacts = set(spec_sources.artifact_paths(served))
+    for path in artifacts:
         if not path.resolve().is_relative_to(served):
             raise SnapshotError(f"term source outside the served root: {path}")
     report = io.StringIO()
@@ -176,6 +177,13 @@ def _validate(root: Path) -> None:
         raise SnapshotError(f"{SERVED}/ failed validation:\n{report.getvalue().strip()}")
     # Load it as the server does: what it cannot load, no reader would get.
     corpus = memo_bank.load_corpus([("@island", served)])
+    # It drops a file without recognisable frontmatter in silence, and so does the
+    # validator. Spec-source documents may have none; any other one is a lost rule.
+    loaded = {doc.abs_path for doc in corpus.docs()}
+    lost = [path.relative_to(root).as_posix() for path in memo_bank._markdown_paths(served)
+            if path not in loaded and path not in artifacts]
+    if lost:
+        raise SnapshotError(f"the server cannot load: {', '.join(lost)}")
     if not any(memo_bank.is_governing(doc) for doc in corpus.docs()):
         raise SnapshotError(f"no active rule under {SERVED}/docs")
 

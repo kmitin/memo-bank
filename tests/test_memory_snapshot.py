@@ -260,6 +260,30 @@ def test_snapshot_refuses_extra_inputs(memory, damage, reason):
     assert re.match(reason, str(refusal.value), re.DOTALL), str(refusal.value)
 
 
+@pytest.mark.parametrize("damage", [
+    lambda text: text.replace("---\n", "--\n", 1),
+    lambda text: "\ufeff" + text,
+    lambda text: text.split("---\n", 2)[2],
+], ids=["damaged-delimiter", "byte-order-mark", "no-frontmatter"])
+def test_committed_rule_the_server_cannot_load_is_refused(memory, damage):
+    """The valid active rule beside it must not let the lost one go unnoticed."""
+    rule = write_rule(memory / "server", "@island", "second-rule", "src/other.py")
+    rule.write_text(damage(rule.read_text()), encoding="utf-8")
+    with pytest.raises(checker.SnapshotError) as refusal:
+        checker.check_snapshot(memory, _commit(memory))
+    assert str(refusal.value) == (
+        "the server cannot load: server/docs/specs/second-rule.md")
+
+
+def test_spec_source_documents_need_no_frontmatter(memory):
+    for rel in ("docs/adr/0001-tokens.md", "docs/superpowers/plans/rotation.md"):
+        path = memory / "server" / rel
+        path.parent.mkdir(parents=True)
+        path.write_text("# Notes\n")
+    commit = _commit(memory)
+    assert checker.check_snapshot(memory, commit)["memory_commit"] == commit
+
+
 def test_cli_refusal_exits_1_with_the_reason(memory):
     done = _cli(memory, _ignored_rule(memory))
     assert (done.returncode, done.stdout) == (1, "")

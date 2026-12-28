@@ -94,6 +94,11 @@ It passes only when all of this holds:
   `git status` with assume-unchanged or skip-worktree are compared too.
 - The registry sets `rules_root` to `server`, `server/` passes validation and at
   least one rule in it has `status: active`.
+- The server loads every Markdown file it reads under `server/docs/`. A file
+  with damaged or missing frontmatter is otherwise dropped without an error.
+  Spec-source documents (`docs/adr/`, `docs/superpowers/specs/` and
+  `docs/superpowers/plans/`) need none, so do not keep rules there: a damaged
+  one in those directories is not detected.
 
 A stray file such as `.DS_Store` under `server/` is refused. So is a checkout
 whose line endings or filters changed the bytes, even if `git status` is clean.
