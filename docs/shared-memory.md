@@ -69,11 +69,50 @@ was. Restoring the checkout is enough; the server does not need a restart.
 
 The server reads the Markdown files in the checkout, not the last commit. An
 uncommitted, untracked or Git-ignored rule file under `server/docs/` is served
-like a reviewed one, and `partial` stays `false`. Keep the shared checkout clean:
+like a reviewed one, and a deleted one is simply left out. `partial` stays
+`false` in both cases. Check the checkout before a reader uses it.
+
+## Check the snapshot
+
+From the engine's source tree, with the full id of the reviewed commit:
 
 ```bash
-git -C /example/memory status --porcelain --ignored --untracked-files=all -- server
+python scripts/check_memory_snapshot.py --root /example/memory --commit <full commit id>
 ```
 
-No output means Git reports no modified, untracked or ignored file there. It
-does not detect edits to files marked skip-worktree or assume-unchanged.
+Exit 0 prints `memory_commit` and `content_digest`. Exit 1 prints
+`snapshot refused:` and the reason; do not start a reader on that checkout. The
+script is not part of the installed `memobank` command, and the server does not
+run it.
+
+It passes only when all of this holds:
+
+- `HEAD` is that commit and nothing is staged.
+- `.island-slices.json` and everything under `server/` are the commit's files,
+  byte for byte. No file or directory is added or missing, ignored ones
+  included, and there is no symlink or submodule. Files hidden from
+  `git status` with assume-unchanged or skip-worktree are compared too.
+- The registry sets `rules_root` to `server`, `server/` passes validation and at
+  least one rule in it has `status: active`.
+
+A stray file such as `.DS_Store` under `server/` is refused. So is a checkout
+whose line endings or filters changed the bytes, even if `git status` is clean.
+
+What it does not cover:
+
+- It checks one moment. A later edit, pull or checkout changes what a running
+  server reads.
+- It does not check which directory a consumer registry points at. Use
+  `server/` inside the checkout you checked.
+- It does not compare files outside `server/` and the registry, apart from
+  refusing staged changes, and it does not check any consumer's local rules.
+- It trusts the local Git object database and the engine running the check.
+
+## Switch and roll back
+
+Keep each approved commit in its own directory, for example a separate clone,
+and do not change a directory while a session reads it. To move to a new commit,
+check its directory, point the consumer registry's `rules_root` at its `server/`
+and start a new session. Sessions already running keep the path they started
+with. To roll back, check the previous directory, point the registry back and
+start a new session.
