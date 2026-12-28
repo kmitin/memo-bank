@@ -57,10 +57,13 @@ first, inherited ones after them. `docs.get` and `docs.get_section` take
 
 ## When the shared checkout is missing
 
-Answers carry `partial: true` and `unavailable: ["@island"]`, and path coverage
-is `incomplete`. Do not treat such an answer as the full set of rules. The
-coverage backlog is left as it was. Restoring the checkout is enough; the server
-does not need a restart.
+Answers carry `partial: true` and list `@island` in `slice_status` as
+`unreachable`. The exception is `docs.get` or `docs.get_section` with another
+`corpus` selected, which reports `partial: false`. `docs.resolve_path`, and
+`docs.compose_context` when given a path or slice, also return
+`unavailable: ["@island"]`; for a path, `coverage` is `incomplete`. Do not treat
+a partial answer as the full set of rules. The coverage backlog is left as it
+was. Restoring the checkout is enough; the server does not need a restart.
 
 ## Limit
 
@@ -69,7 +72,8 @@ uncommitted, untracked or Git-ignored rule file under `server/docs/` is served
 like a reviewed one, and `partial` stays `false`. Keep the shared checkout clean:
 
 ```bash
-git -C /example/memory status --porcelain --ignored -- server
+git -C /example/memory status --porcelain --ignored --untracked-files=all -- server
 ```
 
-No output means nothing there differs from the commit.
+No output means Git reports no modified, untracked or ignored file there. It
+does not detect edits to files marked skip-worktree or assume-unchanged.
