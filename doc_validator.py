@@ -501,9 +501,12 @@ def _snapshot(root: Path, tree: Path) -> None:
 
 
 def validate_staged(root: Path, registry: Path) -> int:
-    """Validate all touched roots before updating any generated Git entries."""
+    """Validate all touched roots before updating any generated Git entries.
+
+    A staged registry with `stage_index: false` validates and writes nothing.
+    """
     from dataclasses import replace
-    from project_config import parse_registry
+    from project_config import load
 
     root, registry = root.resolve(), registry.resolve()
     try:
@@ -519,19 +522,20 @@ def validate_staged(root: Path, registry: Path) -> int:
                 staged_registry = tree / registry.relative_to(root)
                 if staged_registry.exists():
                     registry = staged_registry
-            refs = parse_registry(registry)
+            config = load(registry)
             refs = [replace(r, root=tree / r.root.relative_to(root))
-                    if r.root.is_relative_to(root) else r for r in refs]
+                    if r.root.is_relative_to(root) else r for r in config.slices]
             roots = {r.root for r in refs if r.root.is_relative_to(tree)}
             roots.add(tree)
             pending = {}
             for source in sorted(roots):
                 if not any((tree / p).is_relative_to(source / "docs") for p in docs):
                     continue
-                index = source / "docs/index.json"
+                index = source / "docs/index.json" if config.stage_index else None
                 if _validate(source, refs, index):
                     return 1
-                pending[index.relative_to(tree)] = index.read_bytes()
+                if index is not None:
+                    pending[index.relative_to(tree)] = index.read_bytes()
 
             # Publish the entire batch in one Git index transaction. Leave any
             # local edits to a generated file alone, just like edits to Markdown.
@@ -569,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
         "--index", metavar="PATH", type=Path, default=None,
         help="also write docs/index.json to PATH (only on validator pass)",
     )
-    parser.add_argument("--staged", action="store_true", help="validate and index staged docs")
+    parser.add_argument("--staged", action="store_true", help="validate and index staged docs (no index if the registry sets stage_index: false)")
     parser.add_argument("--registry", type=Path, help="override enclosing project registry")
     args = parser.parse_args(argv)
     root = args.root.resolve()

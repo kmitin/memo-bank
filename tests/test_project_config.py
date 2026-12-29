@@ -1,5 +1,8 @@
 import json
 from pathlib import Path
+
+import pytest
+
 import project_config as pc
 
 
@@ -61,3 +64,49 @@ def test_invalid_parent_chains(tmp_path):
         with pytest.raises(ValueError, match=pairs[0][0]):
             pc.load(_write(tmp_path, {"slices": [
                 {"name": name, "root": name, "parent": parent} for name, parent in pairs]}))
+
+
+def test_stage_index_defaults_to_true_and_can_be_turned_off(tmp_path):
+    assert pc.load(_write(tmp_path, {"slices": []})).stage_index is True
+    assert pc.load(_write(tmp_path, {"slices": [], "stage_index": True})).stage_index is True
+    assert pc.load(_write(tmp_path, {"slices": [], "stage_index": False})).stage_index is False
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, None, []])
+def test_stage_index_rejects_non_booleans(tmp_path, value):
+    with pytest.raises(ValueError, match="stage_index must be true or false"):
+        pc.load(_write(tmp_path, {"slices": [], "stage_index": value}))
+
+
+def test_memory_snapshot_is_optional_and_read_with_rules_root(tmp_path):
+    assert pc.load(_write(tmp_path, {"slices": [], "rules_root": "server"})).memory_snapshot is None
+    for commit in ("a" * 40, "b" * 64):
+        cfg = pc.load(_write(tmp_path, {"slices": [], "rules_root": "server", "memory_snapshot": {
+            "commit": commit, "required_rule_ids": ["one", "two"]}}))
+        assert cfg.memory_snapshot == pc.MemorySnapshot(commit, ("one", "two"))
+
+
+@pytest.mark.parametrize("pin", [
+    None, True, "a" * 40, [], {},
+    {"commit": "a" * 40},
+    {"required_rule_ids": ["one"]},
+    {"commit": "a" * 39, "required_rule_ids": ["one"]},
+    {"commit": "A" * 40, "required_rule_ids": ["one"]},
+    {"commit": "main", "required_rule_ids": ["one"]},
+    {"commit": 7, "required_rule_ids": ["one"]},
+    {"commit": "a" * 40, "required_rule_ids": []},
+    {"commit": "a" * 40, "required_rule_ids": "one"},
+    {"commit": "a" * 40, "required_rule_ids": ["one", "one"]},
+    {"commit": "a" * 40, "required_rule_ids": ["one", " two"]},
+    {"commit": "a" * 40, "required_rule_ids": ["one", 2]},
+    {"commit": "a" * 40, "required_rule_ids": ["one"], "extra": 1},
+])
+def test_malformed_memory_snapshot_is_an_error_not_unpinned(tmp_path, pin):
+    with pytest.raises(ValueError, match="memory_snapshot"):
+        pc.load(_write(tmp_path, {"slices": [], "rules_root": "server", "memory_snapshot": pin}))
+
+
+def test_memory_snapshot_needs_rules_root(tmp_path):
+    pin = {"commit": "a" * 40, "required_rule_ids": ["one"]}
+    with pytest.raises(ValueError, match="memory_snapshot needs rules_root"):
+        pc.load(_write(tmp_path, {"slices": [], "memory_snapshot": pin}))

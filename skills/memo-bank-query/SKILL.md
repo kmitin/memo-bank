@@ -75,6 +75,21 @@ carry `relevance` (0–1). Read `rerank.governing_doc_found`:
 budget-bounded set of sections. Use it when one doc isn't enough but the whole
 corpus is too much.
 
+**About to edit a file?** Pass its `path` with `purpose: "edit"`. Each doc then
+gives its whole Contract and Restrictions, nearest doc first, instead of one
+section that is often the Problem. Leave `purpose` out for questions and reading.
+- Only the headings `Contract`, `Restrictions` and `Restrictions (admissibility)`
+  count, case ignored. A heading written differently, e.g. with closing `#`s, is
+  not picked up. A doc with none of them gives one ordinary section, chosen as in
+  general mode.
+- `references` lists every doc that governs the path, with its `corpus` and `id`.
+- An ID in `omitted_for_budget` has at least one section that did not fit, even if
+  its Contract is in `sections`. Read that doc with `docs_get` before you edit.
+  If the ID is listed under more than one `corpus` in `references`, read each.
+- `mode: "id_list"` has two causes, so check `reason`: the first section did not
+  fit the budget, or nothing matched. In the first case read the `references` one
+  by one, or ask again with a larger `budget_tokens`.
+
 ### Other tools
 - `docs_list(subproject?, kind?)` — survey what exists.
 - `docs_search_archive(query)` — cold history: what we used to do and why it changed.

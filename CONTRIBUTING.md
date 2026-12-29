@@ -39,6 +39,7 @@ project_config.py       reads .island-slices.json
 coverage_loop.py        missing-spec loop      + coverage_backlog.py (its store)
 drift_check.py          stale-spec check
 doc_validator.py        frontmatter + cross-ref validator
+memory_snapshot.py      approved-commit check for shared memory (serve + scripts/)
 scaffold.py             `memobank init`
 benchmark_time_to_context.py
 templates/  hooks/  fixtures/
