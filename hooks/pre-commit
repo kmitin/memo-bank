@@ -2,6 +2,7 @@
 # memo-bank pre-commit — the validator blocks, the maintenance loops only nudge.
 #
 #   validate — validate staged Markdown in each affected root, then stage indexes
+#              (no indexes if the registry sets stage_index: false)
 #   coverage — code being edited that no spec governs   (missing specs, non-blocking)
 #   drift    — governing docs whose code changed since  (stale specs, non-blocking)
 #

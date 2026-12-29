@@ -50,6 +50,8 @@ The hook validates staged Markdown in each affected `docs/` tree, including
 registered projects nested in a monorepo. If validation fails, the commit stops
 and no generated index is staged. On success, the hook stages the corresponding
 `docs/index.json` files and leaves unstaged edits and untracked copies alone.
+If the registry sets `stage_index: false`, the hook validates the same files but
+writes and stages no index.
 Live MCP queries read saved Markdown. Coverage and drift remain advisory.
 
 ## Upgrade an existing hook
@@ -114,6 +116,9 @@ instance files out (corpus tests → `tests/`, eval data → `eval/`), delete th
 vendored engine directory, then verify as above.
 
 ## Share documentation across projects
+
+To keep reviewed common rules in their own Git repository, see
+[Shared memory](docs/shared-memory.md).
 
 Point each island's `.island-slices.json` at the environment it uses. Both optional
 rule roots contain their own `docs/`. Relative paths start beside the registry.

@@ -573,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
         "--index", metavar="PATH", type=Path, default=None,
         help="also write docs/index.json to PATH (only on validator pass)",
     )
-    parser.add_argument("--staged", action="store_true", help="validate and index staged docs")
+    parser.add_argument("--staged", action="store_true", help="validate and index staged docs (no index if the registry sets stage_index: false)")
     parser.add_argument("--registry", type=Path, help="override enclosing project registry")
     args = parser.parse_args(argv)
     root = args.root.resolve()

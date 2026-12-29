@@ -1106,17 +1106,23 @@ TOOLS: list[Tool] = [
         name="docs.compose_context",
         description="Assemble a question-scoped context bundle under a token "
                     "budget (rung 4): one chosen section per candidate in "
-                    "precedence order + first-degree related pointers. Degrades "
-                    "to a precedence-ranked ID list if the top section won't fit "
-                    "— never a mid-section truncation, never a whole-corpus dump. "
+                    "precedence order (purpose='edit' differs, see below) + "
+                    "first-degree related pointers. Degrades to a "
+                    "precedence-ranked ID list if the top section won't fit or "
+                    "nothing matched (check `reason`) — never a mid-section "
+                    "truncation, never a whole-corpus dump. "
                     "Candidate matching is LEXICAL: phrase `question` with the "
                     "domain's actual terms (expand synonyms — auth/HMAC/OIDC, "
                     "not just 'authentication') so the right doc is gathered. "
                     "Before editing a file pass its `path` with purpose='edit': "
                     "each doc then gives its whole Contract and Restrictions, "
-                    "nearest doc first. `references` lists every doc governing "
+                    "nearest doc first. Only the H2 headings `Contract`, "
+                    "`Restrictions` and `Restrictions (admissibility)` count "
+                    "(case ignored); a doc with none of them gives one section "
+                    "as in general mode. `references` lists every doc governing "
                     "the path; an id in `omitted_for_budget` has sections that "
-                    "did not fit, so read that doc before editing.",
+                    "did not fit, so read that doc before editing (each one, if "
+                    "the id is under more than one `corpus` in `references`).",
         inputSchema={
             "type": "object",
             "properties": {"slice": {"type": "string"},

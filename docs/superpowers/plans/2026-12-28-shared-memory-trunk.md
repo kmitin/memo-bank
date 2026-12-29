@@ -2,6 +2,14 @@
 
 > **For agentic workers** — Use `superpowers:executing-plans` or `superpowers:subagent-driven-development` during implementation. Track each step with the checkboxes below.
 
+> **Status, 2026-12-29**
+> - The owner requested implementation on 2026-12-28, which lifts the first global constraint for engine work.
+> - The branch is based on `main` at `a3e1a61` (0.5.0 plus the merged FTS5 search), not `5f2c8dd`.
+> - Tasks 1, 2, 3 and 5 are on `feat/shared-memory-trunk`. Task 4 is a candidate on `exp/approved-search-results`, not merged.
+> - The private pilot step of Task 2 and the model evaluation of Task 4 were not authorized and were not run.
+> - "The expected active rule" in Task 2 was implemented as "the validated `server/` corpus contains at least one active governing document".
+> - The snapshot check is a manual preflight that the server does not enforce.
+
 **Goal** — Claude and Codex should read the same approved rule in two projects while each project keeps its own contracts alongside its code.
 
 **Architecture** — One private Git repository per group of authorized readers holds shared Markdown on `main`. Each project runs its own read-only Memo Bank process against its own registry and the same clean memory revision. Writers propose changes in isolated worktrees. SQLite indexes are disposable and local to each process.
