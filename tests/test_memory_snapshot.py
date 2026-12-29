@@ -620,16 +620,18 @@ def test_malformed_pin_stops_the_server(memory, app, pin):
     """A pin that cannot be read must not be taken for no pin."""
     _configure(app, memory_snapshot=pin)
     done = _serve(app)
-    assert done.returncode not in (0, None) and done.stdout == ""
-    assert "memory_snapshot" in done.stderr
+    assert (done.returncode, done.stdout) == (1, "")
+    assert REFUSED + "memory_snapshot" in done.stderr
+    assert "Traceback" not in done.stderr
 
 
 def test_pin_without_rules_root_stops_the_server(memory, tmp_path):
     registry = _consumer(tmp_path, "control", "Control deploys by hand.")
     _pin(registry, _head(memory))
     done = _serve(registry)
-    assert done.returncode not in (0, None) and done.stdout == ""
-    assert "memory_snapshot needs rules_root" in done.stderr
+    assert (done.returncode, done.stdout) == (1, "")
+    assert REFUSED + "memory_snapshot needs rules_root" in done.stderr
+    assert "Traceback" not in done.stderr
 
 
 def test_pinned_corpus_is_never_reloaded(memory, app):

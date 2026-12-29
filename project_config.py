@@ -23,23 +23,29 @@ class MemorySnapshot:
     required_rule_ids: tuple[str, ...]
 
 
+class MemorySnapshotConfigError(ValueError):
+    """The consumer requested a pin but did not supply a valid one."""
+
+
 def _memory_snapshot(data: dict) -> MemorySnapshot | None:
     """Absent means unpinned. Anything present but malformed is an error, never unpinned."""
     if "memory_snapshot" not in data:
         return None
     pin = data["memory_snapshot"]
     if not isinstance(pin, dict) or set(pin) != {"commit", "required_rule_ids"}:
-        raise ValueError(
+        raise MemorySnapshotConfigError(
             "memory_snapshot must be an object with exactly commit and required_rule_ids")
     if not data.get("rules_root"):
-        raise ValueError("memory_snapshot needs rules_root")
+        raise MemorySnapshotConfigError("memory_snapshot needs rules_root")
     commit, ids = pin["commit"], pin["required_rule_ids"]
     if not isinstance(commit, str) or not COMMIT_ID.fullmatch(commit):
-        raise ValueError(f"memory_snapshot.commit must be a full commit id, got {commit!r}")
-    if (not isinstance(ids, list) or not ids or len(set(map(repr, ids))) != len(ids)
-            or any(not isinstance(i, str) or not i or i != i.strip() for i in ids)):
-        raise ValueError("memory_snapshot.required_rule_ids must be a non-empty list of "
-                         f"distinct rule ids, got {ids!r}")
+        raise MemorySnapshotConfigError(
+            f"memory_snapshot.commit must be a full commit id, got {commit!r}")
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(i, str) or not i or i != i.strip() for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise MemorySnapshotConfigError(
+            f"memory_snapshot.required_rule_ids must be a non-empty list of distinct rule ids, got {ids!r}")
     return MemorySnapshot(commit, tuple(ids))
 
 

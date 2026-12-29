@@ -39,7 +39,7 @@ import frontmatter
 import yaml
 
 import spec_sources
-from project_config import SliceRef, lineage, owner, parse_registry
+from project_config import MemorySnapshotConfigError, SliceRef, lineage, owner, parse_registry
 from project_config import load as load_config
 from search_index import Match, SearchIndex
 from mcp.server import Server
@@ -1327,7 +1327,11 @@ def main() -> int:
         return with_reranked_search(TOOLS, dispatch, reranker) if reranker else (TOOLS, dispatch)
 
     if args.federation:
-        config = load_config(args.federation)
+        try:
+            config = load_config(args.federation)
+        except MemorySnapshotConfigError as exc:
+            LOG.error("shared memory snapshot refused, not serving: %s", exc)
+            return 1
         pinned = {}
         if config.memory_snapshot is not None:
             import memory_snapshot  # local: it imports this module
