@@ -15,8 +15,17 @@
 - `docs.compose_context` takes `purpose: "edit"`, which returns each governing
   document's whole Contract and Restrictions, nearest first, within the budget.
   The default output is unchanged.
-- Add `scripts/check_memory_snapshot.py`, run from a source tree, which refuses
-  a shared memory checkout that is not the approved commit.
+- Add `scripts/check_memory_snapshot.py`, which refuses a shared memory checkout
+  that is not the approved commit. `--require-rule ID` also refuses it unless
+  that rule is active in it and has not passed its `valid_until` date.
+  Installed, the same check runs as `python -m memory_snapshot`. The check
+  validates and loads a private copy of the bytes it compared, so a trunk
+  registry must name `server` by a relative path.
+- A consumer registry can set `memory_snapshot` (`commit` and
+  `required_rule_ids`) for its `rules_root`. `memobank serve --federation` then
+  runs that check at startup, refuses to start if it fails, and serves the
+  verified shared rules from memory for the whole session. Without the field
+  nothing changes.
 - Add a [guide to sharing reviewed rules](docs/shared-memory.md) between
   projects.
 

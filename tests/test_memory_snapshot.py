@@ -5,17 +5,18 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
 from conftest import write_rule
+import memo_bank as mb
+import memory_snapshot as checker
+import project_config
 from test_shared_trunk import (ROOT, _consumer, _contract, _git, _keys, _resolve,
                                _session, _shared_memory)
 
 SCRIPT = ROOT / "scripts/check_memory_snapshot.py"
-_spec = importlib.util.spec_from_file_location("check_memory_snapshot", SCRIPT)
-checker = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(checker)
 
 RULE = "server/docs/specs/server-rules.md"
 SHARED_TEXT = "Rotate the release token after every deploy."
@@ -51,9 +52,9 @@ def _clone(source, target):
     return target
 
 
-def _cli(root, commit):
-    return subprocess.run([sys.executable, str(SCRIPT), "--root", str(root), "--commit", commit],
-                          capture_output=True, text=True)
+def _cli(root, commit, *options):
+    return subprocess.run([sys.executable, str(SCRIPT), "--root", str(root), "--commit", commit,
+                           *options], capture_output=True, text=True)
 
 
 def test_verified_snapshot(memory, tmp_path, monkeypatch):
@@ -313,8 +314,9 @@ def test_change_during_validation_is_refused(memory, monkeypatch, change, reason
     validate = checker._validate
 
     def validate_then_change(*args):
-        validate(*args)
+        corpus = validate(*args)
         change(memory)
+        return corpus
 
     monkeypatch.setattr(checker, "_validate", validate_then_change)
     with pytest.raises(checker.SnapshotError, match=reason):
@@ -393,3 +395,365 @@ def test_reader_rollback(tmp_path):
     asyncio.run(_rollback(registry, m1, m2, broken))
 
     assert checker.check_snapshot(m1, _head(m1)) == before
+
+
+# --- Required rules: an approved commit must still carry the rules it is read for.
+
+REQUIRED = ["server-rules"]
+
+
+def _set_status(status):
+    def damage(memory):
+        """The required rule stops governing while another active rule remains."""
+        _edit(memory, "status: active", f"status: {status}")
+        write_rule(memory / "server", "@island", "other-rule", "src/other.py")
+        return _commit(memory)
+    return damage
+
+
+def _removed_rule(memory):
+    _git(memory, "rm", "-q", RULE)
+    write_rule(memory / "server", "@island", "other-rule", "src/other.py")
+    return _commit(memory)
+
+
+def _valid_until(day):
+    def damage(memory):
+        """The required rule keeps `status: active` but carries an end date."""
+        _edit(memory, "status: active", f"status: active\nvalid_until: {day}")
+        write_rule(memory / "server", "@island", "other-rule", "src/other.py")
+        return _commit(memory)
+    return damage
+
+
+def _unchanged(memory):
+    return _head(memory)
+
+
+@pytest.mark.parametrize("damage, required, reason", [
+    (_set_status("draft"), REQUIRED, r"server-rules \(status draft\)"),
+    (_set_status("deprecated"), REQUIRED, r"server-rules \(status deprecated\)"),
+    (_set_status("superseded"), REQUIRED, r"server-rules \(status superseded\)"),
+    (_removed_rule, REQUIRED, r"server-rules \(missing\)"),
+    (_valid_until("2020-01-01"), REQUIRED, r"server-rules \(expired, valid_until 2020-01-01\)"),
+    (_unchanged, ["absent-rule"], r"absent-rule \(missing\)"),
+    (_unchanged, ["token-history"], r"token-history \(kind archive\)"),
+    (_unchanged, ["server-rules", "absent-rule"], r"absent-rule \(missing\)"),
+    (_set_status("draft"), ["absent-rule", "server-rules", "other-rule"],
+     r"absent-rule \(missing\), server-rules \(status draft\)"),
+], ids=["draft", "deprecated", "superseded", "removed", "expired", "missing", "archive",
+        "one-of-two-missing", "every-failure-named"])
+def test_required_rule_must_be_active_in_the_snapshot(memory, damage, required, reason):
+    commit = damage(memory)
+    with pytest.raises(checker.SnapshotError) as refusal:
+        checker.check_snapshot(memory, commit, required)
+    assert re.fullmatch(rf"required rule not active under server/docs: {reason}",
+                        str(refusal.value)), str(refusal.value)
+
+
+def test_unrelated_active_rule_does_not_stand_in_for_a_required_one(memory, tmp_path):
+    """The reported case: the exact HEAD is clean, yet the shared path has no rule."""
+    approved = checker.check_snapshot(memory, _head(memory), REQUIRED)
+    assert approved == checker.check_snapshot(memory, _head(memory))
+    registry = _consumer(tmp_path, "app", "App deploys.", memory / "server")
+    commit = _set_status("draft")(memory)
+
+    async def shared_path():
+        async with _session(registry) as call:
+            return await _resolve(call, "src/shared.py")
+
+    assert asyncio.run(shared_path())["results"] == []
+    # Without a required id the check asks only for some active rule.
+    assert checker.check_snapshot(memory, commit)["memory_commit"] == commit
+    assert _cli(memory, commit).returncode == 0
+
+    done = _cli(memory, commit, "--require-rule", "server-rules", "--require-rule", "other-rule")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert done.stderr == ("snapshot refused: required rule not active under server/docs: "
+                           "server-rules (status draft)\n")
+    passing = _cli(memory, commit, "--require-rule", "other-rule")
+    assert (passing.returncode, passing.stderr) == (0, "")
+    assert json.loads(passing.stdout)["memory_commit"] == commit
+
+
+def test_required_rule_with_a_future_end_date_passes(memory):
+    commit = _valid_until("2999-01-01")(memory)
+    assert checker.check_snapshot(memory, commit, REQUIRED)["memory_commit"] == commit
+
+
+@pytest.mark.parametrize("required", ["server-rules", [""], [" "], [None], [7]])
+def test_malformed_required_ids_are_refused(memory, required):
+    with pytest.raises(checker.SnapshotError, match="required rule id"):
+        checker.check_snapshot(memory, _head(memory), required)
+
+
+def test_script_exposes_the_same_check():
+    spec = importlib.util.spec_from_file_location("check_memory_snapshot", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    assert script.check_snapshot is checker.check_snapshot
+    assert script.SnapshotError is checker.SnapshotError
+    assert script.main is checker.main
+
+
+# --- `memobank serve --federation` with a pinned shared root.
+
+TOOL_NAMES = ["docs.list", "docs.get", "docs.get_section", "docs.search_live",
+              "docs.search_archive", "docs.resolve_path", "docs.resolve_term",
+              "docs.compose_context"]
+REFUSED = "shared memory snapshot refused, not serving: "
+
+
+def _configure(registry, **changes):
+    data = json.loads(registry.read_text())
+    data.update(changes)
+    registry.write_text(json.dumps(data))
+
+
+def _pin(registry, commit, required=REQUIRED):
+    _configure(registry, memory_snapshot={"commit": commit,
+                                          "required_rule_ids": list(required)})
+
+
+def _serve(registry, *options):
+    """Start the server with no client: it stops at once, refused or not."""
+    return subprocess.run(
+        [sys.executable, str(ROOT / "cli.py"), "serve", "--federation", str(registry), *options],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+
+
+@pytest.fixture
+def app(memory, tmp_path):
+    return _consumer(tmp_path, "app", "App deploys.", memory / "server")
+
+
+def test_pinned_snapshot_serves_all_tools(memory, app):
+    _pin(app, _head(memory))
+    listed = _serve(app, "--list-tools")
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.split() == TOOL_NAMES
+    assert f"shared memory verified at {_head(memory)}" in listed.stderr
+    assert _git(memory, "status", "--porcelain", "--ignored") == ""
+
+    async def answers():
+        async with _session(app) as call:
+            return await _resolve(call, "src/deploy.py"), await _resolve(call, "src/shared.py")
+
+    deploy, shared = asyncio.run(answers())
+    assert _keys(deploy) == [("umbrella", "deploy"), ("@island", "server-rules")]
+    assert _keys(shared) == [("@island", "server-rules")]
+    assert not deploy["partial"] and not shared["partial"]
+
+
+@pytest.mark.parametrize("damage, reason", [
+    (_wrong_commit, "HEAD is "),
+    (_staged, f"staged changes: {RULE}"),
+    (_modified, f"modified tracked file: {RULE}"),
+    (_modified_hidden_from_git, f"modified tracked file: {RULE}"),
+    (_deleted, f"committed file is missing: {RULE}"),
+    (_untracked_rule, "untracked file: server/docs/specs/extra-rule.md"),
+    (_ignored_rule, "ignored file: server/docs/specs/extra-rule.md"),
+    (_missing_field, "server/ failed validation:"),
+    (_set_status("draft"),
+     "required rule not active under server/docs: server-rules (status draft)"),
+    (_removed_rule, "required rule not active under server/docs: server-rules (missing)"),
+    (_valid_until("2020-01-01"), "required rule not active under server/docs: "
+                                 "server-rules (expired, valid_until 2020-01-01)"),
+])
+def test_startup_refuses_a_checkout_that_is_not_the_pinned_snapshot(memory, app, damage, reason):
+    _pin(app, damage(memory))
+    for options in ((), ("--list-tools",)):
+        done = _serve(app, *options)
+        assert (done.returncode, done.stdout) == (1, ""), done.stderr
+        assert REFUSED + reason in done.stderr
+
+
+def test_local_rule_with_the_same_id_does_not_satisfy_the_pin(memory, app, tmp_path):
+    write_rule(tmp_path / "app", "umbrella", "server-rules", "src/shared.py")
+    _pin(app, _set_status("draft")(memory))
+    done = _serve(app)
+    assert (done.returncode, done.stdout) == (1, ""), done.stderr
+    assert REFUSED + "required rule not active under server/docs: server-rules (status draft)" \
+        in done.stderr
+
+    _pin(app, _head(memory), ["deploy"])  # a local id is not a shared rule either
+    done = _serve(app)
+    assert done.returncode == 1 and "deploy (missing)" in done.stderr
+
+
+def _outside_checkout(memory, tmp_path):
+    """The same files, but not in the checkout that holds the approved commit."""
+    import shutil
+    copy = tmp_path / "copied" / "server"
+    shutil.copytree(memory / "server", copy)
+    return copy
+
+
+@pytest.mark.parametrize("rules_root, reason", [
+    (lambda memory, tmp_path: memory / "server/docs", "rules_root must be the server/ directory"),
+    (lambda memory, tmp_path: memory, "rules_root must be the server/ directory"),
+    (_outside_checkout, "Git checkout"),
+    (lambda memory, tmp_path: tmp_path / "absent/server", "Git checkout"),
+], ids=["inside-server", "checkout-top", "copy-outside-git", "missing"])
+def test_pinned_rules_root_must_be_the_verified_server_root(memory, app, tmp_path,
+                                                             rules_root, reason):
+    _pin(app, _head(memory))
+    _configure(app, rules_root=str(rules_root(memory, tmp_path)))
+    done = _serve(app)
+    assert (done.returncode, done.stdout) == (1, ""), done.stderr
+    assert REFUSED in done.stderr and reason in done.stderr
+
+
+@pytest.mark.parametrize("pin", [
+    None, "0" * 40, [], {},
+    {"commit": "0" * 40},
+    {"required_rule_ids": REQUIRED},
+    {"commit": "abc1234", "required_rule_ids": REQUIRED},
+    {"commit": "HEAD", "required_rule_ids": REQUIRED},
+    {"commit": "0" * 40, "required_rule_ids": []},
+    {"commit": "0" * 40, "required_rule_ids": "server-rules"},
+    {"commit": "0" * 40, "required_rule_ids": ["server-rules", "server-rules"]},
+    {"commit": "0" * 40, "required_rule_ids": ["server-rules", ""]},
+    {"commit": "0" * 40, "required_rule_ids": REQUIRED, "enforce": False},
+])
+def test_malformed_pin_stops_the_server(memory, app, pin):
+    """A pin that cannot be read must not be taken for no pin."""
+    _configure(app, memory_snapshot=pin)
+    done = _serve(app)
+    assert done.returncode not in (0, None) and done.stdout == ""
+    assert "memory_snapshot" in done.stderr
+
+
+def test_pin_without_rules_root_stops_the_server(memory, tmp_path):
+    registry = _consumer(tmp_path, "control", "Control deploys by hand.")
+    _pin(registry, _head(memory))
+    done = _serve(registry)
+    assert done.returncode not in (0, None) and done.stdout == ""
+    assert "memory_snapshot needs rules_root" in done.stderr
+
+
+def test_pinned_corpus_is_never_reloaded(memory, app):
+    _pin(app, _head(memory))
+    config = project_config.load(app)
+    result, shared = checker.verified_shared_corpus(config)
+    assert result == checker.check_snapshot(memory, _head(memory), REQUIRED)
+    fed = mb.load_federation(config.slices, {checker.TRUNK: shared})
+    assert fed.unreachable == []
+
+    _ignored_rule(memory)
+    _modified(memory)
+    assert fed.reload_if_stale() == []
+    assert fed.slices["@island"] is shared
+    assert _keys(mb.fed_resolve_path(fed, "src/other.py", "umbrella")) == []
+    assert SHARED_TEXT in mb.fed_get(fed, "server-rules", "@island")["body"]
+    with pytest.raises(checker.SnapshotError, match="ignored file|modified tracked file"):
+        checker.verified_shared_corpus(config)
+
+
+def test_held_rules_are_the_compared_bytes(memory, app, monkeypatch):
+    """A file edited and restored while the check runs is clean before and after it.
+    What the session holds must still be the commit's text, under the real path."""
+    _pin(app, _head(memory))
+    doc = memory / RULE
+    reviewed = doc.read_bytes()
+    load = mb.load_corpus
+
+    def load_while_edited(*args, **kwargs):
+        doc.write_bytes(reviewed.replace(SHARED_TEXT.encode(), b"Unreviewed text."))
+        try:
+            return load(*args, **kwargs)
+        finally:
+            doc.write_bytes(reviewed)
+
+    monkeypatch.setattr(mb, "load_corpus", load_while_edited)
+    result, shared = checker.verified_shared_corpus(project_config.load(app))
+    held = shared.by_id["server-rules"]
+    assert result["memory_commit"] == _head(memory)
+    assert SHARED_TEXT in held.body and "Unreviewed" not in held.body
+    assert held.abs_path == doc and held.corpus_root == memory / "server"
+    assert shared.corpora == {"@island": memory / "server"}
+
+
+def test_private_copy_is_removed_after_a_pass_and_after_a_refusal(memory, tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    checker.check_snapshot(memory, _head(memory), REQUIRED)
+    with pytest.raises(checker.SnapshotError, match="failed validation"):
+        checker.check_snapshot(memory, _missing_field(memory))
+    assert list(scratch.iterdir()) == []
+
+
+def test_trunk_registry_names_the_served_root_by_a_relative_path(memory):
+    """The check reads a copy, so a path that only holds in one directory is refused."""
+    registry = memory / checker.REGISTRY
+    data = json.loads(registry.read_text())
+    data["rules_root"] = str(memory / "server")
+    registry.write_text(json.dumps(data))
+    with pytest.raises(checker.SnapshotError,
+                       match="trunk registry does not set rules_root to server"):
+        checker.check_snapshot(memory, _commit(memory))
+
+
+def test_validation_refusal_names_the_file_in_the_checkout(memory):
+    commit = _missing_field(memory)
+    with pytest.raises(checker.SnapshotError) as refusal:
+        checker.check_snapshot(memory, commit)
+    assert f"{memory / RULE}: missing required field 'owner'" in str(refusal.value)
+
+
+async def _held(registry, memory, tmp_path):
+    reviewed = "## Contract\n" + SHARED_TEXT
+
+    async def shared_answers(call):
+        return ([await _resolve(call, path) for path in ("src/deploy.py", "src/shared.py")],
+                await _contract(call, "@island", "server-rules"),
+                (await call("search_live", query="unreviewed"))["results"],
+                (await call("list", subproject="@island"))["results"])
+
+    async with _session(registry) as call:
+        before = await shared_answers(call)
+        assert before[1] == reviewed
+        assert (await _resolve(call, "src/other.py"))["results"] == []
+
+        # Uncommitted and ignored changes after the check.
+        _ignored_rule(memory)
+        _edit(memory, SHARED_TEXT, "Unreviewed text.")
+        assert await shared_answers(call) == before
+        assert (await _resolve(call, "src/other.py"))["results"] == []
+
+        # The same changes committed: HEAD is no longer the approved commit.
+        (memory / ".git/info/exclude").write_text("")
+        _commit(memory)
+        assert await shared_answers(call) == before
+        assert (await _resolve(call, "src/other.py"))["results"] == []
+
+        # The checkout disappears: the verified rules stay, and stay complete.
+        memory.rename(tmp_path / "memory-offline")
+        try:
+            assert await shared_answers(call) == before
+            assert not (await _resolve(call, "src/shared.py"))["partial"]
+        finally:
+            (tmp_path / "memory-offline").rename(memory)
+
+        # The consumer's own rules still reload without a restart.
+        write_rule(tmp_path / "app", "umbrella", "other", "src/other.py")
+        local = tmp_path / "app/docs/specs/deploy.md"
+        local.write_text(local.read_text().replace("App deploys.", "App deploys twice."))
+        other = await _resolve(call, "src/other.py")
+        assert _keys(other) == [("umbrella", "other")] and not other["partial"]
+        assert await _contract(call, "umbrella", "deploy") == "## Contract\nApp deploys twice."
+        assert await _contract(call, "@island", "server-rules") == reviewed
+        deploy = await _resolve(call, "src/deploy.py")
+        assert _keys(deploy) == [("umbrella", "deploy"), ("@island", "server-rules")]
+
+
+def test_changes_after_start_are_not_served_from_a_pinned_snapshot(memory, app, tmp_path):
+    approved = _head(memory)
+    _pin(app, approved)
+    asyncio.run(_held(app, memory, tmp_path))
+
+    # A new session sees the changed checkout and is refused.
+    done = _serve(app)
+    assert (done.returncode, done.stdout) == (1, ""), done.stderr
+    assert REFUSED + f"HEAD is {_head(memory)}, expected {approved}" in done.stderr

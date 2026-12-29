@@ -8,10 +8,39 @@ and behaves exactly as before.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 SHARED_ROOTS = {"@environment": "environment_rules_root", "@island": "rules_root"}
+COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # full SHA-1 or SHA-256 id
+
+
+@dataclass(frozen=True)
+class MemorySnapshot:
+    """The approved commit of the shared checkout that `rules_root` points into."""
+    commit: str
+    required_rule_ids: tuple[str, ...]
+
+
+def _memory_snapshot(data: dict) -> MemorySnapshot | None:
+    """Absent means unpinned. Anything present but malformed is an error, never unpinned."""
+    if "memory_snapshot" not in data:
+        return None
+    pin = data["memory_snapshot"]
+    if not isinstance(pin, dict) or set(pin) != {"commit", "required_rule_ids"}:
+        raise ValueError(
+            "memory_snapshot must be an object with exactly commit and required_rule_ids")
+    if not data.get("rules_root"):
+        raise ValueError("memory_snapshot needs rules_root")
+    commit, ids = pin["commit"], pin["required_rule_ids"]
+    if not isinstance(commit, str) or not COMMIT_ID.fullmatch(commit):
+        raise ValueError(f"memory_snapshot.commit must be a full commit id, got {commit!r}")
+    if (not isinstance(ids, list) or not ids or len(set(map(repr, ids))) != len(ids)
+            or any(not isinstance(i, str) or not i or i != i.strip() for i in ids)):
+        raise ValueError("memory_snapshot.required_rule_ids must be a non-empty list of "
+                         f"distinct rule ids, got {ids!r}")
+    return MemorySnapshot(commit, tuple(ids))
 
 
 @dataclass(frozen=True)
@@ -79,6 +108,8 @@ class ProjectConfig:
     gold_queries_path: Path | None
     schema_path: Path | None
     stage_index: bool = True  # False: validate staged docs, stage no index.json
+    # Set: `memobank serve --federation` verifies rules_root against it or refuses.
+    memory_snapshot: MemorySnapshot | None = None
 
 
 def load(registry_path: Path) -> ProjectConfig:
@@ -102,6 +133,7 @@ def load(registry_path: Path) -> ProjectConfig:
         gold_queries_path=_resolve(ev.get("gold_queries")),
         schema_path=_resolve(data.get("schema")),
         stage_index=stage_index,
+        memory_snapshot=_memory_snapshot(data),
     )
 
 

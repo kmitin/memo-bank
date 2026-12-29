@@ -10,7 +10,9 @@ Surface (all eight tools live, in both single-corpus and federation mode):
     docs.compose_context
 
 Markdown is authoritative. Both serving modes reload changed sources before
-each request without writing to the project.
+each request without writing to the project. The exception is a shared root
+pinned by the registry's `memory_snapshot`: it is verified against the approved
+commit at startup (see memory_snapshot.py) and then served from memory.
 
 Search is SQLite FTS5 in memory (see search_index.py); nothing is written to disk.
 Optional `--rerank jev` re-ranks docs.search_live semantically via TypeSafe's
@@ -38,6 +40,7 @@ import yaml
 
 import spec_sources
 from project_config import SliceRef, lineage, owner, parse_registry
+from project_config import load as load_config
 from search_index import Match, SearchIndex
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -691,12 +694,17 @@ class Federation:
     unreachable: list[str] = field(default_factory=list)       # names that failed
     refs: list["SliceRef"] = field(default_factory=list)       # for reload
     signatures: dict[str, str] = field(default_factory=dict)   # name -> sig
+    # Verified against an approved commit at startup and held for the session:
+    # never read from disk again, so a later edit cannot be served as reviewed.
+    pinned: dict[str, Corpus] = field(default_factory=dict)
     _index: SearchIndex | None = field(default=None, repr=False, compare=False)
 
     def reload_if_stale(self) -> list[str]:
         """Quarantine failed sources and retry them even if old bytes return."""
         changed = []
         for ref in self.refs:
+            if ref.name in self.pinned:
+                continue
             try:
                 if ref.shared and not (ref.root / "docs").is_dir():
                     raise FileNotFoundError(str(ref.root / "docs"))
@@ -736,8 +744,12 @@ def _load_slice(ref: SliceRef) -> Corpus:
     return load_corpus([(ref.name, ref.root)])
 
 
-def load_federation(registry: list[SliceRef]) -> Federation:
-    fed = Federation(refs=list(registry))
+def load_federation(registry: list[SliceRef],
+                    pinned: dict[str, Corpus] | None = None) -> Federation:
+    """`pinned` maps a source name to its already verified corpus (see
+    memory_snapshot.py); every other source is read from disk and hot-reloaded."""
+    fed = Federation(refs=list(registry), pinned=dict(pinned or {}))
+    fed.slices.update(fed.pinned)
     fed.reload_if_stale()
     return fed
 
@@ -1315,8 +1327,19 @@ def main() -> int:
         return with_reranked_search(TOOLS, dispatch, reranker) if reranker else (TOOLS, dispatch)
 
     if args.federation:
-        registry = parse_registry(args.federation)
-        fed = load_federation(registry)
+        config = load_config(args.federation)
+        pinned = {}
+        if config.memory_snapshot is not None:
+            import memory_snapshot  # local: it imports this module
+            try:
+                verified, shared = memory_snapshot.verified_shared_corpus(config)
+            except memory_snapshot.SnapshotError as exc:
+                LOG.error("shared memory snapshot refused, not serving: %s", exc)
+                return 1
+            pinned[memory_snapshot.TRUNK] = shared
+            LOG.info("shared memory verified at %s (content %s); held for this session",
+                     verified["memory_commit"], verified["content_digest"])
+        fed = load_federation(config.slices, pinned)
         LOG.info("memo-bank federation ready: %d slices ok, %d unreachable",
                  len(fed.slices), len(fed.unreachable))
         tools, dispatch = surface(FED_DISPATCH)

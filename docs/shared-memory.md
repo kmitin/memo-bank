@@ -38,23 +38,82 @@ and resolve the conflict before adopting the shared rules. Use
 
 ## Limit
 
-The server reads the Markdown files in the checkout, not the last commit. An
-uncommitted, untracked or Git-ignored rule file under `server/docs/` is served
-like a reviewed one, and a deleted one is simply left out. `partial` stays
-`false` in both cases. Check the checkout before a reader uses it.
+Without a pin, the server reads the Markdown files in the checkout, not the
+last commit. An uncommitted, untracked or Git-ignored rule file under
+`server/docs/` is served like a reviewed one, and a deleted one is simply left
+out. `partial` stays `false` in both cases. A check run by hand beforehand does
+not change this: the checkout can be edited afterwards. To close the gap,
+[pin the snapshot](#pin-the-snapshot) in the consumer registry.
+
+## Pin the snapshot
+
+Add `memory_snapshot` to the consumer registry, next to `rules_root`:
+
+```json
+{"island":"app","version":1,
+ "rules_root":"/example/memory/server",
+ "memory_snapshot":{"commit":"<full commit id>","required_rule_ids":["server-rules"]},
+ "slices":[{"name":"umbrella","root":"/example/app"}]}
+```
+
+- `commit` is the full id of the reviewed commit of the memory repository. A
+  branch name or a short id is refused.
+- `required_rule_ids` lists the shared rules this consumer relies on, at least
+  one. Each must be in the shared corpus as a spec or state document with
+  `status: active` and `indexed: true`. A missing, draft, deprecated,
+  superseded or archived one is refused, and so is one past its `valid_until`
+  date, whatever other rules are active. A rule with the same id in the
+  consumer's own project does not count.
+
+With the field set, `memobank serve --federation` runs the
+[snapshot check](#check-the-snapshot) on the checkout that holds `rules_root`
+before it answers anything. `rules_root` must be the `server/` directory at the
+top of that checkout. If the check fails, or the field is malformed, or
+`rules_root` is absent, the server logs
+`shared memory snapshot refused, not serving:` with the reason and exits with a
+non-zero status. `--list-tools` is refused in the same way.
+
+When the check passes, the server keeps the shared rules it just verified in
+memory and does not read the checkout again in that session. It loads them from
+the bytes it compared with the commit, not from a second read of the files. An
+edit, an
+ignored file, a commit, a pull or the removal of the checkout after the start
+changes no answer; `@island` stays `ok`. The consumer's own rules still reload
+on every request. A new session runs the check again and is refused if the
+checkout no longer matches.
+
+The pin covers `rules_root` and the server only:
+
+- It needs an engine that knows the field. An older engine ignores it and serves
+  unchecked, so update the engine first and look for `shared memory verified at`
+  in the server log.
+- `environment_rules_root` is not pinned and is read from disk as before.
+- A required rule's `valid_until` is compared with the date of the start. A
+  rule that expires while a session runs stays in its answers, marked
+  `expired`.
+- `memobank coverage`, `memobank drift`, `memobank validate` and the Git hook
+  read the checkout as it is.
+- Whoever can edit the consumer registry can change or remove the pin, so keep
+  the registry where only the owner writes.
+- `--rerank` is unchanged: shared rules are not sent for re-ranking.
 
 ## Check the snapshot
 
-From the engine's source tree, with the full id of the reviewed commit:
+The same check can be run by hand, for example before changing the pin. From
+the engine's source tree, with the full id of the reviewed commit:
 
 ```bash
-python scripts/check_memory_snapshot.py --root /example/memory --commit <full commit id>
+python scripts/check_memory_snapshot.py --root /example/memory \
+    --commit <full commit id> --require-rule server-rules
 ```
 
+With an installed engine, `python -m memory_snapshot` takes the same options.
+Repeat `--require-rule` for every rule that readers rely on. Without it, one
+active rule of any id is enough, which does not show that the rule you need is
+still in force.
+
 Exit 0 prints `memory_commit` and `content_digest`. Exit 1 prints
-`snapshot refused:` and the reason; do not start a reader on that checkout. The
-script is not part of the installed `memobank` command, and the server does not
-run it.
+`snapshot refused:` and the reason; do not start a reader on that checkout.
 
 It passes only when all of this holds:
 
@@ -63,8 +122,13 @@ It passes only when all of this holds:
   byte for byte. No file or directory is added or missing, ignored ones
   included, and there is no symlink or submodule. Files hidden from
   `git status` with assume-unchanged or skip-worktree are compared too.
-- The registry sets `rules_root` to `server`, `server/` passes validation and at
-  least one rule in it has `status: active`.
+- The registry sets `rules_root` to `server`, as a relative path; `server/`
+  passes validation and at least one rule in it has `status: active`.
+- Every required rule is an active, indexed spec or state document under
+  `server/docs/` that has not passed its `valid_until` date. A refusal names
+  each one that is not, with the reason, for example
+  `server-rules (status draft)`, `server-rules (missing)` or
+  `server-rules (expired, valid_until 2020-01-01)`.
 - The server loads every Markdown file it reads under `server/docs/`. A file
   with damaged or missing frontmatter is otherwise dropped without an error.
   Spec-source documents (`docs/adr/`, `docs/superpowers/specs/` and
@@ -75,12 +139,21 @@ It passes only when all of this holds:
 A stray file such as `.DS_Store` under `server/` is refused. So is a checkout
 whose line endings or filters changed the bytes, even if `git status` is clean.
 
+Validation and loading run on a private temporary copy of the bytes that
+matched the commit, removed when the check ends. A file that is edited and put
+back while the check runs therefore cannot reach a reader. For the same reason a
+trunk registry that names `server` by an absolute path is refused.
+
 What it does not cover:
 
-- It checks one moment. A later edit, pull or checkout changes what a running
-  server reads.
-- It does not check which directory a consumer registry points at. Use
-  `server/` inside the checkout you checked.
+- Run by hand, it checks one moment. A later edit, pull or checkout changes
+  what an unpinned server reads. A [pinned](#pin-the-snapshot) server holds what
+  it verified at startup.
+- Run by hand, it does not check which directory a consumer registry points at.
+  Use `server/` inside the checkout you checked. A pinned server derives the
+  checkout from `rules_root` itself.
+- It does not check that a required rule applies to any particular path, only
+  that the rule is in force.
 - It does not compare files outside `server/` and the registry, apart from
   refusing staged changes, and it does not check any consumer's local rules.
 - It does not check that a term map can be read. With a committed term map whose
@@ -116,14 +189,19 @@ Answers carry `partial: true` and list `@island` in `slice_status` as
 a partial answer as the full set of rules. The coverage backlog is left as it
 was. Restoring the checkout is enough; the server does not need a restart.
 
+This describes an unpinned registry. With a [pin](#pin-the-snapshot), a server
+does not start while the checkout is missing, and one already running keeps
+answering from the rules it verified.
+
 ## Switch and roll back
 
 Keep each approved commit in its own directory, for example a separate clone,
 and do not change a directory while a session reads it. To move to a new commit,
-check its directory, point the consumer registry's `rules_root` at its `server/`
-and start a new session. Sessions already running keep the path they started
-with. To roll back, check the previous directory, point the registry back and
-start a new session.
+check its directory, point the consumer registry's `rules_root` at its `server/`,
+set `memory_snapshot.commit` to the new commit when the registry is pinned, and
+start a new session. Sessions already running keep the path they started with,
+and a pinned one keeps the rules it verified. To roll back, check the previous
+directory, point the registry and the pin back and start a new session.
 
 ## Commit rules without a generated index
 
